@@ -13,8 +13,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 pub const SPRITE_SIZE: usize = 32;
-const SPRITE_PIXELS: usize = SPRITE_SIZE * SPRITE_SIZE;
-const SPRITE_DATA_SIZE: usize = SPRITE_PIXELS * 4;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +21,8 @@ pub struct SprInfo {
     pub sprite_count: u32,
     pub extended: bool,
     pub file_size: u64,
+    /// Edge length of each sprite in pixels (32 for classic Tibia, 64 for HD).
+    pub sprite_size: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +36,21 @@ pub struct SprFileReader {
     data: Vec<u8>,
     info: SprInfo,
     header_size: usize,
+    sprite_size: usize,
+}
+
+/// Sprite edge length. Every supported client (classic Tibia, Realera, Realesta,
+/// Miracle, Midhem) stores 32x32 sprites, so this is always 32.
+///
+/// NOTE: an earlier RLE-probe heuristic tried to auto-detect 64x64 "HD" sprites,
+/// but the .spr RLE has no reliable in-band signal for pixel width — a non-
+/// transparency (RGB) sprite makes the colored-run stride ambiguous, so the walk
+/// desyncs and massively over-counts, mis-flagging normal 32x32 clients (e.g.
+/// Tibia 1098) as 64x64 and combing every sprite. If a true HD client ever needs
+/// 64x64, drive it from the sibling .otfi `sprite-size:` field (which is known
+/// and unambiguous), not from probing the RLE.
+fn detect_sprite_size(_data: &[u8], _header_size: usize, _count: u32) -> usize {
+    SPRITE_SIZE
 }
 
 /// Scores a candidate header layout by checking how many of the first address
@@ -99,6 +114,7 @@ impl SprFileReader {
         }
 
         let file_size = data.len() as u64;
+        let sprite_size = detect_sprite_size(&data, header_size, sprite_count);
         Ok(Self {
             data,
             info: SprInfo {
@@ -106,9 +122,15 @@ impl SprFileReader {
                 sprite_count,
                 extended,
                 file_size,
+                sprite_size: sprite_size as u32,
             },
             header_size,
+            sprite_size,
         })
+    }
+
+    pub fn sprite_size(&self) -> usize {
+        self.sprite_size
     }
 
     pub fn get_info(&self) -> &SprInfo {
@@ -177,13 +199,16 @@ impl SprFileReader {
     }
 }
 
-pub fn decompress_to_rgba(compressed: &[u8], transparent: bool) -> Vec<u8> {
-    let mut pixels = vec![0u8; SPRITE_DATA_SIZE];
+/// Decompresses a sprite's RLE into `size`x`size` RGBA. `size` is the edge
+/// length (32 for classic, 64 for HD); pass a reader's `sprite_size()`.
+pub fn decompress_to_rgba_sized(compressed: &[u8], transparent: bool, size: usize) -> Vec<u8> {
+    let sprite_data_size = size * size * 4;
+    let mut pixels = vec![0u8; sprite_data_size];
     let mut write_pos = 0;
     let mut read_pos = 0;
     let channels = if transparent { 4 } else { 3 };
 
-    while read_pos + 4 <= compressed.len() && write_pos < SPRITE_DATA_SIZE {
+    while read_pos + 4 <= compressed.len() && write_pos < sprite_data_size {
         let transparent_count =
             u16::from_le_bytes([compressed[read_pos], compressed[read_pos + 1]]) as usize;
         read_pos += 2;
@@ -203,12 +228,12 @@ pub fn decompress_to_rgba(compressed: &[u8], transparent: bool) -> Vec<u8> {
         }
 
         write_pos += transparent_count * 4;
-        if write_pos > SPRITE_DATA_SIZE {
+        if write_pos > sprite_data_size {
             break;
         }
 
         for _ in 0..colored_count {
-            if write_pos >= SPRITE_DATA_SIZE {
+            if write_pos >= sprite_data_size {
                 break;
             }
             let red = compressed[read_pos];
@@ -233,6 +258,12 @@ pub fn decompress_to_rgba(compressed: &[u8], transparent: bool) -> Vec<u8> {
     }
 
     pixels
+}
+
+/// Backwards-compatible 32x32 decode. Prefer `decompress_to_rgba_sized` with a
+/// reader's `sprite_size()` so HD (64x64) sprites are not truncated.
+pub fn decompress_to_rgba(compressed: &[u8], transparent: bool) -> Vec<u8> {
+    decompress_to_rgba_sized(compressed, transparent, SPRITE_SIZE)
 }
 
 pub struct SprManager {
@@ -271,6 +302,11 @@ impl SprManager {
         self.reader(path)?.read_flags()
     }
 
+    /// Sprite edge length (32 classic, 64 HD) for an open file.
+    pub fn sprite_size(&self, path: &str) -> Result<usize, String> {
+        Ok(self.reader(path)?.sprite_size())
+    }
+
     pub fn read_sprites_raw(&self, path: &str, ids: &[u32]) -> Result<Vec<SpriteData>, String> {
         self.reader(path)?.read_sprites_list(ids)
     }
@@ -290,27 +326,29 @@ impl SprManager {
         let cols = cols.max(1);
         let n = ids.len() as u32;
         let rows = ((n + cols - 1) / cols).max(1);
-        let atlas_w = cols * SPRITE_SIZE as u32;
-        let atlas_h = rows * SPRITE_SIZE as u32;
+        let reader = self.reader(path)?;
+        let ssize = reader.sprite_size();
+        let atlas_w = cols * ssize as u32;
+        let atlas_h = rows * ssize as u32;
 
-        let sprites = self.reader(path)?.read_sprites_list(ids)?;
+        let sprites = reader.read_sprites_list(ids)?;
 
         let decoded: HashMap<u32, Vec<u8>> = sprites
             .into_par_iter()
             .filter(|s| !s.is_empty)
-            .map(|s| (s.id, decompress_to_rgba(&s.compressed_pixels, transparent)))
+            .map(|s| (s.id, decompress_to_rgba_sized(&s.compressed_pixels, transparent, ssize)))
             .collect();
 
-        let row_bytes = SPRITE_SIZE * 4;
+        let row_bytes = ssize * 4;
         let mut atlas = vec![0u8; (atlas_w * atlas_h * 4) as usize];
 
         for (idx, id) in ids.iter().enumerate() {
             let Some(rgba) = decoded.get(id) else {
                 continue;
             };
-            let dst_x = (idx as u32 % cols) * SPRITE_SIZE as u32;
-            let dst_y = (idx as u32 / cols) * SPRITE_SIZE as u32;
-            for y in 0..SPRITE_SIZE as u32 {
+            let dst_x = (idx as u32 % cols) * ssize as u32;
+            let dst_y = (idx as u32 / cols) * ssize as u32;
+            for y in 0..ssize as u32 {
                 let src_off = y as usize * row_bytes;
                 let dst_off = (((dst_y + y) * atlas_w + dst_x) as usize) * 4;
                 atlas[dst_off..dst_off + row_bytes]

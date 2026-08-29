@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, RwLock};
 
-use crate::spr::{decompress_to_rgba, SprManager, SPRITE_SIZE};
+use crate::spr::{decompress_to_rgba_sized, SprManager, SPRITE_SIZE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -110,6 +110,7 @@ enum Extra {
     NpcSale,
     ChangedToExpire,
     Cyclopedia,
+    Str, // length-prefixed string payload (u16 len + bytes)
     Ignored, // accepted, no payload, not recorded
 }
 
@@ -216,6 +217,16 @@ const FLAGS_V3: &[FlagSpec] = &[
     (0x1C, "miniMap", Extra::U16),
     (0x1D, "lensHelp", Extra::U16),
     (0x1E, "fullGround", Extra::None),
+    // OTClient/OTCv8 8.6-era attributes back-ported onto 7.55-7.72 clients
+    // (e.g. Realera): market/cloth/bones carried on a 772 dat. On-disk ids are
+    // unshifted for this era, so these sit one below their 7.80+ positions.
+    (0x20, "cloth", Extra::U16),
+    (0x21, "market", Extra::Market),
+    (0x22, "defaultAction", Extra::U16),
+    (0x26, "bones", Extra::Bones),
+    (0x27, "name", Extra::Str),
+    (0x28, "changedToExpire", Extra::U16),
+    (0xFE, "chargeable", Extra::Ignored),
 ];
 
 const FLAGS_V4: &[FlagSpec] = &[
@@ -252,6 +263,19 @@ const FLAGS_V4: &[FlagSpec] = &[
     (0x1E, "lensHelp", Extra::U16),
     (0x1F, "fullGround", Extra::None),
     (0x20, "ignoreLook", Extra::None),
+    // OTClient/OTCv8 8.6-era attributes carried on 7.80-8.54 dats (e.g. Realera
+    // 8.0). For this era every on-disk id >= 8 is +1 vs the 8.6 canonical
+    // numbering, so cloth/market/bones land here at 0x21/0x22/0x27.
+    (0x21, "cloth", Extra::U16),
+    (0x22, "market", Extra::Market),
+    (0x23, "defaultAction", Extra::U16),
+    (0x24, "wrappable", Extra::None),
+    (0x25, "unwrappable", Extra::None),
+    (0x26, "topEffect", Extra::None),
+    (0x27, "bones", Extra::Bones),
+    (0x28, "name", Extra::Str),
+    (0x29, "changedToExpire", Extra::U16),
+    (0xFE, "chargeable", Extra::Ignored), // deprecated flag still present in some dats
 ];
 
 const FLAGS_V5: &[FlagSpec] = &[
@@ -620,6 +644,15 @@ impl<'a> DatReader<'a> {
             Extra::Cyclopedia => {
                 self.read_u16()?;
             }
+            Extra::Str => {
+                let s = self.read_string()?;
+                if !name.is_empty() {
+                    thing.props.push(ThingProp {
+                        name: name.to_string(),
+                        value: Some(s),
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -661,9 +694,34 @@ impl<'a> DatReader<'a> {
         let has_frame_groups = self.frame_groups && thing.is_outfit;
         let group_count = if has_frame_groups { self.read_u8()? } else { 1 };
 
-        for group_idx in 0..group_count {
+        // OTClient stores multiple frame groups for creatures: group 0 = idle
+        // (the standing pose) and group 1 = moving (the walk cycle). We flatten
+        // them into one frame sequence for a single geometry. Groups can have
+        // DIFFERENT geometry, though — many creatures store a compact 1x1 idle
+        // group and a full 2x2 moving group (with the whole 8-frame walk). Since
+        // `sprite_slot` assumes one constant per-frame block, we anchor on the
+        // group with the LARGEST block (the full-size / moving animation, the one
+        // worth seeing) and concatenate every group that shares that block. This
+        // recovers the walk frames that an anchor-on-group-0 approach would drop
+        // for those creatures, while behaving identically when all groups share a
+        // block (the common case).
+        struct Grp {
+            width: u8,
+            height: u8,
+            exact_size: u8,
+            layers: u8,
+            pattern_x: u8,
+            pattern_y: u8,
+            pattern_z: u8,
+            frames: u8,
+            block: u32,
+            ids: Vec<u32>,
+        }
+        let mut groups: Vec<Grp> = Vec::with_capacity(group_count as usize);
+
+        for _ in 0..group_count {
             if has_frame_groups {
-                self.read_u8()?; // group type
+                self.read_u8()?; // frame group type
             }
 
             let width = self.read_u8()?;
@@ -690,13 +748,13 @@ impl<'a> DatReader<'a> {
                 }
             }
 
-            let total = width as u32
+            let block = width as u32
                 * height as u32
                 * layers as u32
                 * pattern_x as u32
                 * pattern_y as u32
-                * pattern_z as u32
-                * frames as u32;
+                * pattern_z as u32;
+            let total = block * frames as u32;
             // A zero-size group (e.g. a deprecated/gap item id) is a legitimate
             // empty entry, not a version-detection mismatch.
             if total > 4096 {
@@ -708,35 +766,60 @@ impl<'a> DatReader<'a> {
 
             let id_width = if self.extended { 4 } else { 2 };
             let id_bytes = self.take(total as usize * id_width)?;
+            let ids: Vec<u32> = id_bytes
+                .chunks_exact(id_width)
+                .map(|b| {
+                    if self.extended {
+                        u32::from_le_bytes(b.try_into().unwrap())
+                    } else {
+                        u16::from_le_bytes(b.try_into().unwrap()) as u32
+                    }
+                })
+                .collect();
 
-            // Keep the first group (idle) as the thing's primary layout.
-            if group_idx == 0 {
-                let mut sprite_index = Vec::with_capacity(total as usize);
-                if self.extended {
-                    sprite_index.extend(
-                        id_bytes
-                            .chunks_exact(4)
-                            .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
-                    );
-                } else {
-                    sprite_index.extend(
-                        id_bytes
-                            .chunks_exact(2)
-                            .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as u32),
-                    );
-                }
-                thing.width = width;
-                thing.height = height;
-                thing.exact_size = exact_size;
-                thing.layers = layers;
-                thing.pattern_x = pattern_x;
-                thing.pattern_y = pattern_y;
-                thing.pattern_z = pattern_z;
-                thing.frames = frames;
-                thing.sprite_index = sprite_index;
-            }
+            groups.push(Grp {
+                width,
+                height,
+                exact_size,
+                layers,
+                pattern_x,
+                pattern_y,
+                pattern_z,
+                frames,
+                block,
+                ids,
+            });
         }
 
+        // Anchor on the largest-block group (ties keep the earliest, i.e. idle).
+        let base_idx = groups
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, g)| g.block)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        if let Some(base) = groups.get(base_idx) {
+            thing.width = base.width;
+            thing.height = base.height;
+            thing.exact_size = base.exact_size;
+            thing.layers = base.layers;
+            thing.pattern_x = base.pattern_x;
+            thing.pattern_y = base.pattern_y;
+            thing.pattern_z = base.pattern_z;
+            let base_block = base.block;
+
+            let mut merged: Vec<u32> = Vec::new();
+            let mut total_frames: u32 = 0;
+            for g in &groups {
+                if g.block == base_block {
+                    merged.extend_from_slice(&g.ids);
+                    total_frames += g.frames as u32;
+                }
+            }
+            thing.frames = total_frames.clamp(1, 255) as u8;
+            thing.sprite_index = merged;
+        }
         Ok(())
     }
 
@@ -844,6 +927,7 @@ const SIGNATURE_VERSIONS: &[(u32, u32)] = &[
     (0x41BF619C, 740),
     (0x42F81973, 750),
     (0x437B2B8F, 755),
+    (0x439D5A66, 772),
     (0x439D5A33, 770),
     (0x439D5A33, 760),
     (0x44CE4743, 780),
@@ -1120,8 +1204,7 @@ pub fn open_dat_auto(path: &str, force_version: Option<u32>) -> Result<DatFile, 
 
 // ---------- Composition ----------
 
-const TILE: usize = SPRITE_SIZE; // 32
-const TILE_BYTES: usize = TILE * TILE * 4;
+const TILE: usize = SPRITE_SIZE; // 32 (classic default; HD files use the reader's sprite_size)
 
 fn sprite_slot(
     t: &Thing,
@@ -1144,10 +1227,17 @@ fn sprite_slot(
         + tx) as usize
 }
 
-fn blend_tile(canvas: &mut [u8], canvas_w: usize, dst_x: usize, dst_y: usize, tile: &[u8]) {
-    for y in 0..TILE {
-        for x in 0..TILE {
-            let s = (y * TILE + x) * 4;
+fn blend_tile(
+    canvas: &mut [u8],
+    canvas_w: usize,
+    dst_x: usize,
+    dst_y: usize,
+    tile: &[u8],
+    tile_size: usize,
+) {
+    for y in 0..tile_size {
+        for x in 0..tile_size {
+            let s = (y * tile_size + x) * 4;
             let sa = tile[s + 3] as u32;
             if sa == 0 {
                 continue;
@@ -1245,11 +1335,12 @@ pub fn compose_from_decoded(
     pz: u32,
     layer: Option<u32>,
     addons: u32,
+    tile: usize,
 ) -> ThingRender {
     let w = t.width as usize;
     let h = t.height as usize;
-    let canvas_w = w * TILE;
-    let canvas_h = h * TILE;
+    let canvas_w = w * tile;
+    let canvas_h = h * tile;
     let mut canvas = vec![0u8; canvas_w * canvas_h * 4];
 
     for &p in &cell_pattern_ys(t, py, addons) {
@@ -1263,13 +1354,13 @@ pub fn compose_from_decoded(
                     if sid == 0 {
                         continue;
                     }
-                    let Some(tile) = decoded.get(&sid) else {
+                    let Some(tile_px) = decoded.get(&sid) else {
                         continue;
                     };
-                    debug_assert_eq!(tile.len(), TILE_BYTES);
-                    let dst_x = (w - 1 - tx as usize) * TILE;
-                    let dst_y = (h - 1 - ty as usize) * TILE;
-                    blend_tile(&mut canvas, canvas_w, dst_x, dst_y, tile);
+                    debug_assert_eq!(tile_px.len(), tile * tile * 4);
+                    let dst_x = (w - 1 - tx as usize) * tile;
+                    let dst_y = (h - 1 - ty as usize) * tile;
+                    blend_tile(&mut canvas, canvas_w, dst_x, dst_y, tile_px, tile);
                 }
             }
         }
@@ -1282,6 +1373,12 @@ pub fn compose_from_decoded(
     }
 }
 
+/// Sprite edge length for a file (32 classic, 64 HD), used to size the compose
+/// canvas and per-tile decode so HD sprites are not truncated to 32x32.
+fn tile_size(spr: &SprManager, spr_path: &str) -> usize {
+    spr.sprite_size(spr_path).unwrap_or(TILE)
+}
+
 fn read_decoded(
     spr: &SprManager,
     spr_path: &str,
@@ -1289,11 +1386,12 @@ fn read_decoded(
     transparent: bool,
 ) -> Result<HashMap<u32, Vec<u8>>, String> {
     use rayon::prelude::*;
+    let ts = tile_size(spr, spr_path);
     let sprites = spr.read_sprites_raw(spr_path, ids)?;
     Ok(sprites
         .into_par_iter()
         .filter(|s| !s.is_empty)
-        .map(|s| (s.id, decompress_to_rgba(&s.compressed_pixels, transparent)))
+        .map(|s| (s.id, decompress_to_rgba_sized(&s.compressed_pixels, transparent, ts)))
         .collect())
 }
 
@@ -1313,8 +1411,9 @@ pub fn compose_thing_cell(
     let mut ids = Vec::new();
     cell_sprite_ids(t, frame, px, py, pz, layer, addons, &mut ids);
     let decoded = read_decoded(spr, spr_path, &ids, transparent)?;
+    let tile = tile_size(spr, spr_path);
     Ok(compose_from_decoded(
-        &decoded, t, frame, px, py, pz, layer, addons,
+        &decoded, t, frame, px, py, pz, layer, addons, tile,
     ))
 }
 
@@ -1372,13 +1471,14 @@ pub fn compose_things_row(
         cell_sprite_ids(t, frame, px, py, pz, None, addons, &mut all_ids);
     }
     let decoded = read_decoded(spr, spr_path, &all_ids, transparent)?;
+    let tile = tile_size(spr, spr_path);
 
     let renders: Vec<ThingRender> = things
         .par_iter()
         .map(|t| {
             let frame = preview_frame(t, global_frame, animate_enabled);
             let (_, px, py, pz) = preview_pattern(t);
-            compose_from_decoded(&decoded, t, frame, px, py, pz, None, addons)
+            compose_from_decoded(&decoded, t, frame, px, py, pz, None, addons, tile)
         })
         .collect();
 
@@ -1435,8 +1535,9 @@ pub fn compose_thing_sheet(
 ) -> Result<ThingRender, String> {
     use rayon::prelude::*;
 
-    let cell_w = t.width as usize * TILE;
-    let cell_h = t.height as usize * TILE;
+    let tile = tile_size(spr, spr_path);
+    let cell_w = t.width as usize * tile;
+    let cell_h = t.height as usize * tile;
     let cols = t.pattern_x as usize * t.layers as usize;
     let rows = t.pattern_y as usize * t.frames as usize * t.pattern_z as usize;
     let sheet_w = cols * cell_w;
@@ -1474,7 +1575,7 @@ pub fn compose_thing_sheet(
     let rendered: Vec<(usize, usize, ThingRender)> = cells
         .into_par_iter()
         .map(|(pz, py, px, l, frame)| {
-            let cell = compose_from_decoded(&decoded, t, frame, px, py, pz, Some(l), 0);
+            let cell = compose_from_decoded(&decoded, t, frame, px, py, pz, Some(l), 0, tile);
             let ox = (px as usize * t.layers as usize + l as usize) * cell_w;
             let oy = ((pz as usize * t.pattern_y as usize + py as usize) * t.frames as usize
                 + frame as usize)
@@ -1640,8 +1741,9 @@ pub fn compose_thing_gif(
         cell_sprite_ids(t, frame, px, py, pz, None, addons, &mut ids);
     }
     let decoded = read_decoded(spr, spr_path, &ids, transparent)?;
+    let tile = tile_size(spr, spr_path);
     let renders: Vec<ThingRender> = (start..t.frames as u32)
-        .map(|frame| compose_from_decoded(&decoded, t, frame, px, py, pz, None, addons))
+        .map(|frame| compose_from_decoded(&decoded, t, frame, px, py, pz, None, addons, tile))
         .collect();
     encode_gif(&renders, delay_ms)
 }
