@@ -1713,11 +1713,13 @@ pub fn compose_things_sheet(
     })
 }
 
-/// Composes every animation frame at a fixed direction/pattern into an
-/// animated GIF. `px` selects the outfit direction (0=N, 1=E, 2=S, 3=W);
-/// callers pass 0 for things without directional patterns. When
-/// `skip_first_frame` is set, frame 0 (the outfit's standing pose) is left
-/// out so the GIF loops over just the walking frames.
+/// Composes every animation frame into an animated GIF. `px` selects the
+/// outfit direction (0=N, 1=E, 2=S, 3=W); callers pass 0 for things without
+/// directional patterns. When `all_dirs` is set, `px` is ignored and every
+/// frame is a horizontal strip of all pattern_x directions (N, E, S, W) so an
+/// outfit's walking animation is exported for each direction in one file.
+/// When `skip_first_frame` is set, frame 0 (the outfit's standing pose) is
+/// left out so the GIF loops over just the walking frames.
 #[allow(clippy::too_many_arguments)]
 pub fn compose_thing_gif(
     spr: &SprManager,
@@ -1730,22 +1732,62 @@ pub fn compose_thing_gif(
     transparent: bool,
     delay_ms: u32,
     skip_first_frame: bool,
+    all_dirs: bool,
 ) -> Result<Vec<u8>, String> {
     if t.frames <= 1 {
         return Err("This item has no animation to export".to_string());
     }
     let start = if skip_first_frame { 1 } else { 0 };
+    let dirs: Vec<u32> = if all_dirs {
+        (0..t.pattern_x.max(1) as u32).collect()
+    } else {
+        vec![px]
+    };
 
     let mut ids = Vec::new();
     for frame in start..t.frames as u32 {
-        cell_sprite_ids(t, frame, px, py, pz, None, addons, &mut ids);
+        for &d in &dirs {
+            cell_sprite_ids(t, frame, d, py, pz, None, addons, &mut ids);
+        }
     }
     let decoded = read_decoded(spr, spr_path, &ids, transparent)?;
     let tile = tile_size(spr, spr_path);
     let renders: Vec<ThingRender> = (start..t.frames as u32)
-        .map(|frame| compose_from_decoded(&decoded, t, frame, px, py, pz, None, addons, tile))
+        .map(|frame| {
+            let cells: Vec<ThingRender> = dirs
+                .iter()
+                .map(|&d| compose_from_decoded(&decoded, t, frame, d, py, pz, None, addons, tile))
+                .collect();
+            stitch_horizontal(cells)
+        })
         .collect();
     encode_gif(&renders, delay_ms)
+}
+
+/// Places same-sized renders side by side, left to right, at 1:1 scale.
+fn stitch_horizontal(mut cells: Vec<ThingRender>) -> ThingRender {
+    if cells.len() <= 1 {
+        return cells.pop().unwrap_or(ThingRender {
+            width_px: 0,
+            height_px: 0,
+            rgba: Vec::new(),
+        });
+    }
+    let (cw, ch) = (cells[0].width_px as usize, cells[0].height_px as usize);
+    let out_w = cw * cells.len();
+    let mut rgba = vec![0u8; out_w * ch * 4];
+    for (i, cell) in cells.iter().enumerate() {
+        for y in 0..ch {
+            let src = y * cw * 4;
+            let dst = (y * out_w + i * cw) * 4;
+            rgba[dst..dst + cw * 4].copy_from_slice(&cell.rgba[src..src + cw * 4]);
+        }
+    }
+    ThingRender {
+        width_px: out_w as u32,
+        height_px: ch as u32,
+        rgba,
+    }
 }
 
 /// Encodes a sequence of same-sized RGBA renders as an animated, looping GIF.

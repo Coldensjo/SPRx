@@ -199,9 +199,9 @@ fn export_thing(
     Ok(path.display().to_string())
 }
 
-/// Exports a thing's animation as a looping GIF at a fixed direction/pattern.
-/// `dir` selects the outfit direction (0=N, 1=E, 2=S, 3=W); ignored for
-/// things without directional patterns.
+/// Exports a thing's animation as a looping GIF. `dir` selects the outfit
+/// direction (0=N, 1=E, 2=S, 3=W); ignored for things without directional
+/// patterns. `all_dirs` renders every direction side by side in each frame.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn export_thing_gif(
@@ -214,6 +214,7 @@ fn export_thing_gif(
     dir: Option<u32>,
     addons: Option<u32>,
     skip_first_frame: Option<bool>,
+    all_dirs: Option<bool>,
     transparent: bool,
     out_path: String,
     unique: Option<bool>,
@@ -239,6 +240,7 @@ fn export_thing_gif(
         transparent,
         220,
         skip_first_frame.unwrap_or(false),
+        all_dirs.unwrap_or(false),
     )?;
 
     let path = if unique.unwrap_or(false) {
@@ -317,6 +319,85 @@ fn export_things(
                     out_path
                 };
                 std::fs::write(&out_path, png)
+                    .map_err(|e| format!("Failed to write {}: {}", out_path.display(), e))
+            })();
+            (id, result)
+        })
+        .collect();
+
+    let failed: Vec<u32> = results
+        .iter()
+        .filter_map(|(id, result)| result.as_ref().err().map(|_| *id))
+        .collect();
+    Ok(ExportThingsResult {
+        exported: results.len() - failed.len(),
+        failed,
+    })
+}
+
+/// Exports several animated things as individual looping GIFs in one backend
+/// call. Outfits with directional patterns get every direction side by side;
+/// everything else uses its default preview pattern. `skip_first_frame` only
+/// applies to outfits (frame 0 is their standing pose). Things with a single
+/// frame are reported as failed.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn export_things_gif(
+    spr_state: State<SprManagerState>,
+    dat_state: State<DatManagerState>,
+    spr_path: String,
+    dat_path: String,
+    category: String,
+    ids: Vec<u32>,
+    addons: Option<u32>,
+    skip_first_frame: Option<bool>,
+    transparent: bool,
+    out_dir: String,
+    unique: Option<bool>,
+) -> Result<ExportThingsResult, String> {
+    use rayon::prelude::*;
+
+    if ids.is_empty() {
+        return Err("Nothing to export".to_string());
+    }
+
+    let cat =
+        Category::parse(&category).ok_or_else(|| format!("invalid category: {}", category))?;
+    let out_dir = PathBuf::from(out_dir);
+
+    let dat_manager = dat_state.read().map_err(|e| format!("lock: {e}"))?;
+    let file = dat_manager.file(&dat_path)?;
+    let spr_manager = spr_state.read().map_err(|e| format!("lock: {e}"))?;
+
+    let results: Vec<(u32, Result<(), String>)> = ids
+        .par_iter()
+        .map(|&id| {
+            let result = (|| {
+                let thing = file
+                    .thing(cat, id)
+                    .ok_or_else(|| format!("unknown {} id {}", category, id))?;
+                let all_dirs = thing.is_outfit && thing.pattern_x > 1;
+                let (_, px, py, pz) = dat::preview_pattern(thing);
+                let gif = dat::compose_thing_gif(
+                    &spr_manager,
+                    &spr_path,
+                    thing,
+                    px,
+                    py,
+                    pz,
+                    addons.unwrap_or(0),
+                    transparent,
+                    220,
+                    skip_first_frame.unwrap_or(false) && thing.is_outfit,
+                    all_dirs,
+                )?;
+                let out_path = out_dir.join(format!("{}_{}.gif", id, category));
+                let out_path = if unique.unwrap_or(false) {
+                    unique_output_path(out_path)
+                } else {
+                    out_path
+                };
+                std::fs::write(&out_path, gif)
                     .map_err(|e| format!("Failed to write {}: {}", out_path.display(), e))
             })();
             (id, result)
@@ -670,6 +751,7 @@ pub fn run() {
             export_thing,
             export_thing_gif,
             export_things,
+            export_things_gif,
             export_things_sheet,
             export_sprites,
             export_things_to_zip,

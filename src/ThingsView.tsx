@@ -10,6 +10,7 @@ import {
 	exportThingsToZip,
 	exportCombinedSheetToZip,
 	exportThingGif,
+	exportThingsGif,
 	getThing,
 	getThings,
 	OpenDat,
@@ -21,9 +22,9 @@ import {
 	thingUrl
 } from './spr';
 import type { Toast } from './App';
-import { loadZoomIdx, saveZoomIdx, type ExportSettings } from './settings';
+import { loadShowIds, loadZoomIdx, saveShowIds, saveZoomIdx, type ExportSettings } from './settings';
 
-const ZOOM_LEVELS = [48, 64, 96, 128];
+const ZOOM_LEVELS = [32, 48, 64, 96, 128];
 const GRID_PAD = 8;
 const ANIM_INTERVAL_MS = 220;
 // Usable width inside the details preview box (260px panel minus its padding/border).
@@ -119,6 +120,8 @@ interface RowProps {
 	addons: number;
 	selectedId: number | null;
 	selectedIds: Set<number>;
+	/** Whether to render the id label under each cell. */
+	showIds: boolean;
 	onCellMouseDown: (e: React.MouseEvent, id: number) => void;
 	onContextMenu: (e: React.MouseEvent, id: number) => void;
 }
@@ -362,6 +365,7 @@ const ThingRow = memo(function ThingRow({
 	addons,
 	selectedId,
 	selectedIds,
+	showIds,
 	onCellMouseDown,
 	onContextMenu
 }: RowProps) {
@@ -439,7 +443,7 @@ const ThingRow = memo(function ThingRow({
 							addons={addons}
 						/>
 					)}
-					<div className="ss-cell-id">{cell.label}</div>
+					{showIds && <div className="ss-cell-id">{cell.label}</div>}
 				</div>
 			))}
 		</div>
@@ -481,7 +485,8 @@ export default function ThingsView({
 	const [things, setThings] = useState<ThingSummary[] | null>(null);
 	const [loadError, setLoadError] = useState<string | null>(null);
 	const [search, setSearch] = useState('');
-	const [zoomIdx, setZoomIdx] = useState(() => loadZoomIdx('things', 1, ZOOM_LEVELS.length - 1));
+	const [zoomIdx, setZoomIdx] = useState(() => loadZoomIdx('things', 2, ZOOM_LEVELS.length - 1));
+	const [showIds, setShowIds] = useState(loadShowIds);
 	const [detail, setDetail] = useState<ThingDetail | null>(null);
 	const [menu, setMenu] = useState<MenuState | null>(null);
 	const [playing, setPlaying] = useState(true);
@@ -526,13 +531,14 @@ export default function ThingsView({
 	const [viewport, setViewport] = useState({ w: 0, h: 0 });
 
 	useEffect(() => saveZoomIdx('things', zoomIdx), [zoomIdx]);
+	useEffect(() => saveShowIds(showIds), [showIds]);
 
 	const zoom = ZOOM_LEVELS[zoomIdx];
 	// Addons only ever apply to outfits; other categories always pass mask 0.
 	const outfitAddons = category === 'outfit' ? addons : 0;
 	const showMissileDirectionGrids = category === 'missile' && showAllMissileDirections;
 	const cellW = (showMissileDirectionGrids ? zoom * 3 : zoom) + 16;
-	const cellH = (showMissileDirectionGrids ? zoom * 3 : zoom) + 16 + 16;
+	const cellH = (showMissileDirectionGrids ? zoom * 3 : zoom) + 16 + (showIds ? 16 : 0);
 
 	useEffect(() => {
 		let cancelled = false;
@@ -981,10 +987,11 @@ export default function ThingsView({
 		[spr.path, dat.path, category, transparent, fixedFolder, outfitAddons, showToast]
 	);
 
-	// Exports one thing's animation as a looping GIF at a fixed direction.
+	// Exports one thing's animation as a looping GIF — at a fixed direction, or
+	// with every direction side by side when `allDirs` is set (outfits).
 	const doExportGif = useCallback(
-		async (id: number, dir: number | undefined, skipFirstFrame: boolean) => {
-			const filename = `${id}_${category}.gif`;
+		async (id: number, dir: number | undefined, skipFirstFrame: boolean, allDirs = false) => {
+			const filename = `${id}_${category}${allDirs ? '_all' : ''}.gif`;
 			let out: string | null;
 			if (fixedFolder) {
 				out = await join(fixedFolder, filename);
@@ -1006,9 +1013,10 @@ export default function ThingsView({
 					transparent,
 					out,
 					!!fixedFolder,
-					outfitAddons
+					outfitAddons,
+					allDirs
 				);
-				showToast('ok', `Exported ${category} ${id} (GIF)`);
+				showToast('ok', `Exported ${category} ${id} (GIF${allDirs ? ', all directions' : ''})`);
 			} catch (e) {
 				showToast('error', String(e));
 			}
@@ -1053,6 +1061,48 @@ export default function ThingsView({
 		},
 		[doExport, spr.path, dat.path, category, transparent, fixedFolder, outfitAddons, showToast]
 	);
+
+	// Exports every selected animated thing into a chosen folder, one GIF per
+	// id. Outfits get all directions side by side; single-frame ids are skipped.
+	const exportSelectedGifs = useCallback(async () => {
+		const ids = [...selectedIdsRef.current]
+			.filter(id => ((things ?? []).find(t => t.id === id)?.frames ?? 0) > 1)
+			.sort((a, b) => a - b);
+		if (ids.length === 0) {
+			showToast('error', 'None of the selected things are animated');
+			return;
+		}
+		if (ids.length === 1) {
+			const allDirs = category === 'outfit' && ((things ?? []).find(t => t.id === ids[0])?.patternX ?? 0) > 1;
+			await doExportGif(ids[0], undefined, skipStandingFrame && category === 'outfit', allDirs);
+			return;
+		}
+		const dir = fixedFolder ?? (await openDialog({ directory: true, title: `Choose a folder for ${ids.length} GIFs` }));
+		if (!dir || typeof dir !== 'string') return;
+		try {
+			const { exported, failed } = await exportThingsGif(
+				spr.path,
+				dat.path,
+				category,
+				ids,
+				skipStandingFrame,
+				transparent,
+				dir,
+				!!fixedFolder,
+				outfitAddons
+			);
+			if (failed.length === 0) {
+				showToast('ok', `Exported ${exported} GIF${exported !== 1 ? 's' : ''} to ${dir}`);
+			} else {
+				showToast(
+					'error',
+					`Exported ${exported}, failed ${failed.length} (${failed.slice(0, 8).join(', ')}${failed.length > 8 ? '…' : ''})`
+				);
+			}
+		} catch (e) {
+			showToast('error', String(e));
+		}
+	}, [things, doExportGif, skipStandingFrame, spr.path, dat.path, category, transparent, fixedFolder, outfitAddons, showToast]);
 
 	// Exports the selected things into a single combined spritesheet PNG using
 	// the layout preset from Export settings (configurable via the settings menu).
@@ -1161,6 +1211,13 @@ export default function ThingsView({
 			showToast('error', String(e));
 		}
 	}, [exportSettings, spr.path, dat.path, category, transparent, fixedFolder, showToast]);
+
+	// How many of the selected things have more than one frame (GIF-exportable).
+	// Must stay above the early returns below (hooks run unconditionally).
+	const selectedAnimatedCount = useMemo(
+		() => (things ?? []).reduce((n, t) => n + (selectedIds.has(t.id) && t.frames > 1 ? 1 : 0), 0),
+		[things, selectedIds]
+	);
 
 	if (loadError) {
 		return (
@@ -1304,6 +1361,11 @@ export default function ThingsView({
 					Animate
 				</label>
 
+				<label className="ss-toggle" title="Show the id under each sprite">
+					<input type="checkbox" checked={showIds} onChange={e => setShowIds(e.target.checked)} />
+					IDs
+				</label>
+
 				{category === 'outfit' && (things ?? []).some(t => t.patternY > 1) && (
 					<label className="ss-toggle" title="Blend outfit addons over the base outfit">
 						<input type="checkbox" checked={addons !== 0} onChange={e => setAddons(e.target.checked ? 3 : 0)} />
@@ -1360,6 +1422,7 @@ export default function ThingsView({
 								category={category}
 								cells={rowCells}
 								showAllMissileDirections={showAllMissileDirections}
+								showIds={showIds}
 								top={GRID_PAD + row * cellH}
 								zoom={zoom}
 								cellW={cellW}
@@ -1491,6 +1554,18 @@ export default function ThingsView({
 														<Film size={14} />
 														{showDirs ? `Export as GIF (${DIRECTIONS[dir]})…` : 'Export as GIF…'}
 													</button>
+													{showDirs && (
+														<button
+															className="ss-menu-item"
+															onClick={() =>
+																(setShowExportMenu(false),
+																void doExportGif(detail.id, undefined, skipStandingFrame, true))
+															}
+														>
+															<Film size={14} />
+															Export as GIF (all directions)…
+														</button>
+													)}
 												</>
 											)}
 											{selectedIds.size > 1 && (
@@ -1502,6 +1577,15 @@ export default function ThingsView({
 														<Grid3X3 size={14} />
 														Export {selectedIds.size} as one combined spritesheet…
 													</button>
+													{selectedAnimatedCount > 0 && (
+														<button
+															className="ss-menu-item"
+															onClick={() => (setShowExportMenu(false), void exportSelectedGifs())}
+														>
+															<Film size={14} />
+															Export {selectedAnimatedCount} animated as GIFs…
+														</button>
+													)}
 													<div className="ss-menu-sep" />
 													<button
 														className="ss-menu-item"
@@ -1653,6 +1737,12 @@ export default function ThingsView({
 								<Grid3X3 size={14} />
 								Export {selectedIds.size} selected as one combined spritesheet…
 							</button>
+							{selectedAnimatedCount > 0 && (
+								<button className="ss-menu-item" onClick={() => (setMenu(null), void exportSelectedGifs())}>
+									<Film size={14} />
+									Export {selectedAnimatedCount} selected animated as GIFs…
+								</button>
+							)}
 							<div className="ss-menu-sep" />
 							<button className="ss-menu-item" onClick={() => (setMenu(null), void exportSelectedToZip('image'))}>
 								<Archive size={14} />
@@ -1678,6 +1768,19 @@ export default function ThingsView({
 								Export spritesheet ({menuThing.patternX * menuThing.layers}×
 								{menuThing.frames * menuThing.patternY * menuThing.patternZ} cells)…
 							</button>
+							{menuThing.frames > 1 && (
+								<button
+									className="ss-menu-item"
+									onClick={() => {
+										setMenu(null);
+										const allDirs = category === 'outfit' && menuThing.patternX > 1;
+										void doExportGif(menu.id, undefined, skipStandingFrame && category === 'outfit', allDirs);
+									}}
+								>
+									<Film size={14} />
+									Export as GIF{category === 'outfit' && menuThing.patternX > 1 ? ' (all directions)' : ''}…
+								</button>
+							)}
 						</>
 					)}
 				</div>

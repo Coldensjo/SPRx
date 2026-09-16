@@ -4,7 +4,7 @@ import { join } from '@tauri-apps/api/path';
 import { Copy, FileImage, Grid3X3, Loader2, Search, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { atlasUrl, exportSprites, fetchFlags, OpenFile, parseSearch } from './spr';
 import type { Toast } from './App';
-import { loadZoomIdx, saveZoomIdx, type ExportSettings } from './settings';
+import { loadShowIds, loadZoomIdx, saveShowIds, saveZoomIdx, type ExportSettings } from './settings';
 
 const ZOOM_LEVELS = [32, 48, 64, 96];
 const GRID_PAD = 8;
@@ -44,6 +44,8 @@ interface RowProps {
 	onCellMouseDown: (e: React.MouseEvent, id: number) => void;
 	onCellContextMenu: (e: React.MouseEvent, id: number) => void;
 	onHover: (id: number | null) => void;
+	/** Whether to render the id label under each cell. */
+	showIds: boolean;
 }
 
 const GridRow = memo(function GridRow({
@@ -57,7 +59,8 @@ const GridRow = memo(function GridRow({
 	selected,
 	onCellMouseDown,
 	onCellContextMenu,
-	onHover
+	onHover,
+	showIds
 }: RowProps) {
 	const url = atlasUrl(file, ids, transparent);
 	return (
@@ -83,7 +86,7 @@ const GridRow = memo(function GridRow({
 							backgroundRepeat: 'no-repeat'
 						}}
 					/>
-					<div className="ss-cell-id">{id}</div>
+					{showIds && <div className="ss-cell-id">{id}</div>}
 				</div>
 			))}
 		</div>
@@ -108,6 +111,7 @@ export default function Viewer({ file, transparent, onTransparentChange, exportS
 	const [category, setCategory] = useState<Category>('all');
 	const [search, setSearch] = useState('');
 	const [zoomIdx, setZoomIdx] = useState(() => loadZoomIdx('sprites', 2, ZOOM_LEVELS.length - 1));
+	const [showIds, setShowIds] = useState(loadShowIds);
 	const [selected, setSelected] = useState<Set<number>>(new Set());
 	const [anchor, setAnchor] = useState<number | null>(null);
 	const [hoverId, setHoverId] = useState<number | null>(null);
@@ -120,10 +124,11 @@ export default function Viewer({ file, transparent, onTransparentChange, exportS
 	const [viewport, setViewport] = useState({ w: 0, h: 0 });
 
 	useEffect(() => saveZoomIdx('sprites', zoomIdx), [zoomIdx]);
+	useEffect(() => saveShowIds(showIds), [showIds]);
 
 	const zoom = ZOOM_LEVELS[zoomIdx];
 	const cellW = zoom + 14;
-	const cellH = zoom + 14 + 16;
+	const cellH = zoom + 14 + (showIds ? 16 : 0);
 
 	// Load the empty/colored flags once per file
 	useEffect(() => {
@@ -382,6 +387,11 @@ export default function Viewer({ file, transparent, onTransparentChange, exportS
 					Transparency
 				</label>
 
+				<label className="ss-toggle" title="Show the id under each sprite">
+					<input type="checkbox" checked={showIds} onChange={e => setShowIds(e.target.checked)} />
+					IDs
+				</label>
+
 				<div className="ss-zoom">
 					<button
 						className="ss-zoom-btn"
@@ -416,6 +426,7 @@ export default function Viewer({ file, transparent, onTransparentChange, exportS
 							zoom={zoom}
 							cellW={cellW}
 							cellH={cellH}
+							showIds={showIds}
 							transparent={transparent}
 							selected={selected}
 							onCellMouseDown={handleCellMouseDown}

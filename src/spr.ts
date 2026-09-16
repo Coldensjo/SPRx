@@ -119,7 +119,8 @@ export async function exportThing(
 
 /** Exports a thing's animation as a looping GIF. `dir` selects the outfit
  *  direction (0=N, 1=E, 2=S, 3=W); ignored for things without directions.
- *  `skipFirstFrame` leaves out frame 0 (an outfit's standing pose). */
+ *  `skipFirstFrame` leaves out frame 0 (an outfit's standing pose). `allDirs`
+ *  renders every direction side by side in each frame (outfits). */
 export async function exportThingGif(
 	sprPath: string,
 	datPath: string,
@@ -130,7 +131,8 @@ export async function exportThingGif(
 	transparent: boolean,
 	outPath: string,
 	unique?: boolean,
-	addons?: number
+	addons?: number,
+	allDirs?: boolean
 ): Promise<string> {
 	return invoke<string>('export_thing_gif', {
 		sprPath,
@@ -140,6 +142,7 @@ export async function exportThingGif(
 		dir,
 		addons,
 		skipFirstFrame,
+		allDirs,
 		transparent,
 		outPath,
 		unique
@@ -169,6 +172,33 @@ export async function exportThings(
 		ids,
 		mode,
 		addons,
+		transparent,
+		outDir,
+		unique
+	});
+}
+
+/** Exports several animated things as individual looping GIFs into `outDir`.
+ *  Outfits get every direction side by side; `skipFirstFrame` applies to
+ *  outfits only. Single-frame ids are reported in `failed`. */
+export async function exportThingsGif(
+	sprPath: string,
+	datPath: string,
+	category: ThingCategory,
+	ids: number[],
+	skipFirstFrame: boolean,
+	transparent: boolean,
+	outDir: string,
+	unique?: boolean,
+	addons?: number
+): Promise<ExportThingsResult> {
+	return invoke<ExportThingsResult>('export_things_gif', {
+		sprPath,
+		datPath,
+		category,
+		ids,
+		addons,
+		skipFirstFrame,
 		transparent,
 		outDir,
 		unique

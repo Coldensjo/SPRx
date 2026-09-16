@@ -77,6 +77,23 @@ export function saveZoomIdx(view: string, idx: number): void {
 	}
 }
 
+/** Whether grids show the id label under each sprite (shared by both views; default on). */
+export function loadShowIds(): boolean {
+	try {
+		return localStorage.getItem('sprx.showIds') !== '0';
+	} catch {
+		return true;
+	}
+}
+
+export function saveShowIds(show: boolean): void {
+	try {
+		localStorage.setItem('sprx.showIds', show ? '1' : '0');
+	} catch {
+		// Non-critical preference; ignore storage failures.
+	}
+}
+
 export function saveExportSettings(settings: ExportSettings): void {
 	try {
 		localStorage.setItem(EXPORT_KEY, JSON.stringify(settings));
