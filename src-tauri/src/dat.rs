@@ -3,12 +3,143 @@
 // distinct parser configuration is tried and the one that consumes the file
 // exactly to EOF wins.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, RwLock};
 
 use crate::spr::{decompress_to_rgba_sized, SprManager, SPRITE_SIZE};
+
+// ---------- Lossless attribute / frame-group model ----------
+//
+// The `Thing` fields used for rendering (width, frames, sprite_index, props…)
+// are a *derived* view. The editor and the writer work on `attrs` and `groups`,
+// which keep every attribute (including ignored/unknown ones) in file order
+// with its original payload bytes, and every frame group with its animation
+// data, so an untouched thing writes back byte-for-byte.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AttrKind {
+    /// No payload.
+    #[default]
+    None,
+    /// One little-endian u16.
+    U16,
+    /// Two little-endian u16 (light: level, color; offset: x, y).
+    U16x2,
+    /// Market block: category, tradeAs, showAs, name, profession, level.
+    Market,
+    /// Four (x, y) i16 pairs.
+    Bones,
+    /// Length-prefixed string.
+    Str,
+    /// Opaque payload kept verbatim (e.g. npcSale lists).
+    Raw,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketValue {
+    pub category: u16,
+    pub trade_as: u16,
+    pub show_as: u16,
+    pub name: String,
+    pub profession: u16,
+    pub level: u16,
+}
+
+/// One .dat attribute in file order. `raw` holds the original payload bytes;
+/// on write they are reused verbatim as long as the typed value still matches
+/// them, so untouched attributes never get re-encoded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ThingAttr {
+    /// Flag byte (≤ 10.x) or varint attribute id (11+).
+    pub id: u32,
+    /// Canonical name for this client version, "" for unnamed flags.
+    pub name: String,
+    pub kind: AttrKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<[i32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market: Option<MarketValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bones: Option<Vec<[i32; 2]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Animation {
+    /// 0 = asynchronous, 1 = synchronous.
+    pub mode: u8,
+    /// 0 = infinite, >0 = loop count, <0 = ping-pong.
+    pub loop_count: i32,
+    /// -1 = random start frame.
+    pub start_frame: i8,
+    /// (min, max) milliseconds per frame.
+    pub durations: Vec<[u32; 2]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameGroup {
+    /// 0 = idle, 1 = moving (only written when the file has frame groups).
+    pub group_type: u8,
+    pub width: u8,
+    pub height: u8,
+    pub exact_size: u8,
+    pub layers: u8,
+    pub pattern_x: u8,
+    pub pattern_y: u8,
+    pub pattern_z: u8,
+    pub frames: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation: Option<Animation>,
+    pub sprite_index: Vec<u32>,
+}
+
+impl FrameGroup {
+    pub fn block(&self) -> u32 {
+        self.width as u32
+            * self.height as u32
+            * self.layers as u32
+            * self.pattern_x as u32
+            * self.pattern_y as u32
+            * self.pattern_z as u32
+    }
+
+    pub fn total(&self) -> u32 {
+        self.block() * self.frames as u32
+    }
+}
+
+/// Parser/writer layout for a .dat file: what the auto-detection settled on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatConfig {
+    pub version: u32,
+    pub extended: bool,
+    pub frame_durations: bool,
+    pub frame_groups: bool,
+    /// Tibia 11+ varint-encoded attribute ids (0x80+ bytes are continuations, not flags).
+    pub vli_attrs: bool,
+}
+
+/// One entry of the attribute catalog for a client version (for the editor).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlagSpecInfo {
+    pub id: u32,
+    pub name: String,
+    pub kind: AttrKind,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -55,6 +186,11 @@ pub struct Thing {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub is_outfit: bool,
+    /// Lossless attribute list in file order (see module notes above).
+    pub attrs: Vec<ThingAttr>,
+    /// Lossless frame groups; exactly one for non-outfits and for files
+    /// without frame groups.
+    pub groups: Vec<FrameGroup>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +203,7 @@ pub struct DatInfo {
     pub outfit_count: u32,
     pub effect_count: u32,
     pub missile_count: u32,
+    pub config: DatConfig,
 }
 
 pub struct DatFile {
@@ -75,6 +212,9 @@ pub struct DatFile {
     pub outfits: Vec<Thing>,
     pub effects: Vec<Thing>,
     pub missiles: Vec<Thing>,
+    pub config: DatConfig,
+    /// Set by every in-memory edit; cleared when the file is written.
+    pub dirty: bool,
 }
 
 impl DatFile {
@@ -87,6 +227,15 @@ impl DatFile {
         }
     }
 
+    pub fn things_mut(&mut self, cat: Category) -> &mut Vec<Thing> {
+        match cat {
+            Category::Item => &mut self.items,
+            Category::Outfit => &mut self.outfits,
+            Category::Effect => &mut self.effects,
+            Category::Missile => &mut self.missiles,
+        }
+    }
+
     pub fn thing(&self, cat: Category, id: u32) -> Option<&Thing> {
         let list = self.things(cat);
         let first = if cat == Category::Item { 100 } else { 1 };
@@ -95,6 +244,227 @@ impl DatFile {
         }
         list.get((id - first) as usize)
     }
+
+    pub fn thing_mut(&mut self, cat: Category, id: u32) -> Option<&mut Thing> {
+        let first = if cat == Category::Item { 100 } else { 1 };
+        if id < first {
+            return None;
+        }
+        self.things_mut(cat).get_mut((id - first) as usize)
+    }
+
+    /// How many sprite-index slots (across every thing and frame group)
+    /// reference each sprite id. Used to decide whether a sprite can be
+    /// replaced in place or must be allocated fresh.
+    pub fn sprite_usage(&self) -> HashMap<u32, u32> {
+        let mut usage = HashMap::new();
+        for list in [&self.items, &self.outfits, &self.effects, &self.missiles] {
+            for t in list {
+                for g in &t.groups {
+                    for &sid in &g.sprite_index {
+                        if sid != 0 {
+                            *usage.entry(sid).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        usage
+    }
+
+    /// Replaces a thing's attributes and frame groups after validating them
+    /// against this file's layout, then refreshes the derived render view.
+    pub fn update_thing(
+        &mut self,
+        cat: Category,
+        id: u32,
+        attrs: Vec<ThingAttr>,
+        groups: Vec<FrameGroup>,
+    ) -> Result<Thing, String> {
+        let config = self.config;
+        let thing = self
+            .thing_mut(cat, id)
+            .ok_or_else(|| format!("unknown thing id {}", id))?;
+        let mut candidate = thing.clone();
+        candidate.attrs = attrs;
+        candidate.groups = groups;
+        validate_thing(&candidate, &config)?;
+        derive_props(&mut candidate);
+        merge_groups(&mut candidate);
+        *thing = candidate.clone();
+        self.dirty = true;
+        Ok(candidate)
+    }
+}
+
+/// Checks a thing can be written with the file's layout.
+pub fn validate_thing(t: &Thing, cfg: &DatConfig) -> Result<(), String> {
+    let has_frame_groups = cfg.frame_groups && t.is_outfit;
+    if t.groups.is_empty() {
+        return Err("a thing needs at least one frame group".to_string());
+    }
+    if !has_frame_groups && t.groups.len() != 1 {
+        return Err("this file stores one frame group per thing".to_string());
+    }
+    for g in &t.groups {
+        if g.width == 0 || g.height == 0 || g.layers == 0 {
+            return Err("width, height and layers must be at least 1".to_string());
+        }
+        if g.pattern_x == 0 || g.pattern_y == 0 || g.pattern_z == 0 || g.frames == 0 {
+            return Err("patterns and frames must be at least 1".to_string());
+        }
+        if cfg.version <= 750 && g.pattern_z != 1 {
+            return Err("clients up to 7.50 have no Z pattern (must be 1)".to_string());
+        }
+        if g.total() > 4096 {
+            return Err(format!("frame group has {} sprites (max 4096)", g.total()));
+        }
+        if g.sprite_index.len() != g.total() as usize {
+            return Err(format!(
+                "sprite index has {} entries but the geometry needs {}",
+                g.sprite_index.len(),
+                g.total()
+            ));
+        }
+        if !cfg.extended {
+            if let Some(bad) = g.sprite_index.iter().find(|&&s| s > 0xFFFF) {
+                return Err(format!("sprite id {} does not fit this file's 16-bit sprite ids", bad));
+            }
+        }
+        if let Some(anim) = &g.animation {
+            if g.frames > 1 && cfg.frame_durations && anim.durations.len() != g.frames as usize {
+                return Err(format!(
+                    "animation has {} durations for {} frames",
+                    anim.durations.len(),
+                    g.frames
+                ));
+            }
+        }
+    }
+    for a in &t.attrs {
+        // An id's payload shape is fixed by the file layout; a mismatch would
+        // desync every later thing in the file.
+        if let Some((_, extra)) = spec_for_id(cfg, a.id) {
+            if kind_of(extra) != a.kind {
+                return Err(format!(
+                    "attribute {} (0x{:02X}) must be of kind {:?} in this client version",
+                    a.name,
+                    a.id,
+                    kind_of(extra)
+                ));
+            }
+        } else if !cfg.vli_attrs {
+            return Err(format!(
+                "attribute 0x{:02X} is not defined for client version {}",
+                a.id, cfg.version
+            ));
+        }
+    }
+    let mut w = DatWriter::new(*cfg);
+    w.write_attrs(t)?;
+    Ok(())
+}
+
+/// Recomputes the display `props` (and market `name`) from `attrs`.
+pub fn derive_props(t: &mut Thing) {
+    t.props.clear();
+    t.name = None;
+    for a in &t.attrs {
+        if a.name.is_empty() {
+            continue;
+        }
+        let value = match a.kind {
+            AttrKind::None => {
+                // Pre-7.55 "offset" has no payload and means an implicit (8, 8).
+                if a.name == "offset" {
+                    Some("8, 8".to_string())
+                } else {
+                    None
+                }
+            }
+            AttrKind::U16 => a.num.map(|v| v.to_string()),
+            AttrKind::U16x2 => a.pair.map(|[x, y]| format!("{}, {}", x, y)),
+            AttrKind::Market => a.market.as_ref().map(|m| {
+                t.name = Some(m.name.clone());
+                format!(
+                    "\"{}\" cat {} tradeAs {} showAs {} prof {} lvl {}",
+                    m.name, m.category, m.trade_as, m.show_as, m.profession, m.level
+                )
+            }),
+            AttrKind::Bones => a.bones.as_ref().map(|b| {
+                b.iter()
+                    .map(|[x, y]| format!("({}, {})", x, y))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }),
+            AttrKind::Str => a.text.clone(),
+            AttrKind::Raw => Some(format!("{} bytes", a.raw.as_ref().map_or(0, Vec::len))),
+        };
+        t.props.push(ThingProp {
+            name: a.name.clone(),
+            value,
+        });
+    }
+}
+
+/// Flattens `groups` into the single-geometry render view (width, frames,
+/// sprite_index…). OTClient stores multiple frame groups for creatures:
+/// group 0 = idle (the standing pose) and group 1 = moving (the walk cycle).
+/// Groups can have DIFFERENT geometry — many creatures store a compact 1x1
+/// idle group and a full 2x2 moving group (with the whole 8-frame walk). Since
+/// `sprite_slot` assumes one constant per-frame block, we anchor on the group
+/// with the LARGEST block (the full-size / moving animation, the one worth
+/// seeing) and concatenate every group that shares that block. This recovers
+/// the walk frames that an anchor-on-group-0 approach would drop for those
+/// creatures, while behaving identically when all groups share a block (the
+/// common case).
+pub fn merge_groups(t: &mut Thing) {
+    let base_idx = t
+        .groups
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, g)| g.block())
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let Some(base) = t.groups.get(base_idx) else {
+        return;
+    };
+    t.width = base.width;
+    t.height = base.height;
+    t.exact_size = base.exact_size;
+    t.layers = base.layers;
+    t.pattern_x = base.pattern_x;
+    t.pattern_y = base.pattern_y;
+    t.pattern_z = base.pattern_z;
+    let base_block = base.block();
+
+    let mut merged: Vec<u32> = Vec::new();
+    let mut total_frames: u32 = 0;
+    for g in &t.groups {
+        if g.block() == base_block {
+            merged.extend_from_slice(&g.sprite_index);
+            total_frames += g.frames as u32;
+        }
+    }
+    t.frames = total_frames.clamp(1, 255) as u8;
+    t.sprite_index = merged;
+}
+
+/// Maps a frame of the merged render view back to (group index, frame within
+/// that group). Only groups sharing the anchor block contribute frames.
+pub fn merged_frame_to_group(t: &Thing, frame: u32) -> Option<(usize, u32)> {
+    let base_block = t.groups.iter().map(FrameGroup::block).max()?;
+    let mut offset = 0u32;
+    for (i, g) in t.groups.iter().enumerate() {
+        if g.block() != base_block {
+            continue;
+        }
+        if frame < offset + g.frames as u32 {
+            return Some((i, frame - offset));
+        }
+        offset += g.frames as u32;
+    }
+    None
 }
 
 // ---------- Flag tables (one per client-version era, from ObjectBuilder) ----------
@@ -378,69 +748,129 @@ fn flags_for_version(version: u32) -> &'static [FlagSpec] {
 }
 
 /// Tibia 11+ encodes attribute ids as protobuf-style varints (decoded ThingAttr ids).
+type VliFlagSpec = (u32, &'static str, Extra);
+
+const FLAGS_VLI: &[VliFlagSpec] = &[
+    (0, "ground", Extra::U16),
+    (1, "groundBorder", Extra::None),
+    (2, "onBottom", Extra::None),
+    (3, "onTop", Extra::None),
+    (4, "container", Extra::None),
+    (5, "stackable", Extra::None),
+    (6, "forceUse", Extra::None),
+    (7, "multiUse", Extra::None),
+    (8, "writable", Extra::U16),
+    (9, "writableOnce", Extra::U16),
+    (10, "fluidContainer", Extra::None),
+    (11, "fluid", Extra::None),
+    (12, "unpassable", Extra::None),
+    (13, "unmoveable", Extra::None),
+    (14, "blockMissile", Extra::None),
+    (15, "blockPathfind", Extra::None),
+    (16, "noMoveAnimation", Extra::None),
+    (17, "pickupable", Extra::None),
+    (18, "hangable", Extra::None),
+    (19, "vertical", Extra::None),
+    (20, "horizontal", Extra::None),
+    (21, "rotatable", Extra::None),
+    (22, "light", Extra::U16x2),
+    (23, "dontHide", Extra::None),
+    (24, "translucent", Extra::None),
+    (25, "offset", Extra::U16x2),
+    (26, "elevation", Extra::U16),
+    (27, "lyingObject", Extra::None),
+    (28, "animateAlways", Extra::None),
+    (29, "miniMap", Extra::U16),
+    (30, "lensHelp", Extra::U16),
+    (31, "fullGround", Extra::None),
+    (32, "ignoreLook", Extra::None),
+    (33, "cloth", Extra::U16),
+    (34, "market", Extra::Market),
+    (35, "usable", Extra::None),
+    (36, "wrappable", Extra::None),
+    (37, "unwrappable", Extra::None),
+    (38, "topEffect", Extra::None),
+    (39, "upgradeClassification", Extra::U16),
+    (40, "npcSale", Extra::NpcSale),
+    (41, "changedToExpire", Extra::ChangedToExpire),
+    (42, "corpse", Extra::Ignored),
+    (43, "playerCorpse", Extra::Ignored),
+    (44, "cyclopedia", Extra::Cyclopedia),
+    (45, "ammo", Extra::Ignored),
+    (46, "showOffSocket", Extra::Ignored),
+    (47, "reportable", Extra::Ignored),
+    (48, "wearOut", Extra::Ignored),
+    (49, "clockExpire", Extra::Ignored),
+    (50, "expire", Extra::Ignored),
+    (51, "expireStop", Extra::Ignored),
+    (52, "decoKit", Extra::Ignored),
+    (100, "opacity", Extra::Ignored),
+    (101, "notPreWalkable", Extra::Ignored),
+    (251, "defaultAction", Extra::U16),
+    (252, "floorChange", Extra::Ignored),
+    (253, "noMoveAnimation", Extra::None),
+    (254, "chargeable", Extra::Ignored),
+];
+
 fn attr_spec_vli(id: u32) -> Option<(&'static str, Extra)> {
-    match id {
-        255 => None,
-        0 => Some(("ground", Extra::U16)),
-        1 => Some(("groundBorder", Extra::None)),
-        2 => Some(("onBottom", Extra::None)),
-        3 => Some(("onTop", Extra::None)),
-        4 => Some(("container", Extra::None)),
-        5 => Some(("stackable", Extra::None)),
-        6 => Some(("forceUse", Extra::None)),
-        7 => Some(("multiUse", Extra::None)),
-        8 => Some(("writable", Extra::U16)),
-        9 => Some(("writableOnce", Extra::U16)),
-        10 => Some(("fluidContainer", Extra::None)),
-        11 => Some(("fluid", Extra::None)),
-        12 => Some(("unpassable", Extra::None)),
-        13 => Some(("unmoveable", Extra::None)),
-        14 => Some(("blockMissile", Extra::None)),
-        15 => Some(("blockPathfind", Extra::None)),
-        16 => Some(("noMoveAnimation", Extra::None)),
-        17 => Some(("pickupable", Extra::None)),
-        18 => Some(("hangable", Extra::None)),
-        19 => Some(("vertical", Extra::None)),
-        20 => Some(("horizontal", Extra::None)),
-        21 => Some(("rotatable", Extra::None)),
-        22 => Some(("light", Extra::U16x2)),
-        23 => Some(("dontHide", Extra::None)),
-        24 => Some(("translucent", Extra::None)),
-        25 => Some(("offset", Extra::U16x2)),
-        26 => Some(("elevation", Extra::U16)),
-        27 => Some(("lyingObject", Extra::None)),
-        28 => Some(("animateAlways", Extra::None)),
-        29 => Some(("miniMap", Extra::U16)),
-        30 => Some(("lensHelp", Extra::U16)),
-        31 => Some(("fullGround", Extra::None)),
-        32 => Some(("ignoreLook", Extra::None)),
-        33 => Some(("cloth", Extra::U16)),
-        34 => Some(("market", Extra::Market)),
-        35 => Some(("usable", Extra::None)),
-        36 => Some(("wrappable", Extra::None)),
-        37 => Some(("unwrappable", Extra::None)),
-        38 => Some(("topEffect", Extra::None)),
-        39 => Some(("upgradeClassification", Extra::U16)),
-        40 => Some(("npcSale", Extra::NpcSale)),
-        41 => Some(("changedToExpire", Extra::ChangedToExpire)),
-        42 => Some(("corpse", Extra::Ignored)),
-        43 => Some(("playerCorpse", Extra::Ignored)),
-        44 => Some(("cyclopedia", Extra::Cyclopedia)),
-        45 => Some(("ammo", Extra::Ignored)),
-        46 => Some(("showOffSocket", Extra::Ignored)),
-        47 => Some(("reportable", Extra::Ignored)),
-        48 => Some(("wearOut", Extra::Ignored)),
-        49 => Some(("clockExpire", Extra::Ignored)),
-        50 => Some(("expire", Extra::Ignored)),
-        51 => Some(("expireStop", Extra::Ignored)),
-        52 => Some(("decoKit", Extra::Ignored)),
-        100 => Some(("opacity", Extra::Ignored)),
-        101 => Some(("notPreWalkable", Extra::Ignored)),
-        251 => Some(("defaultAction", Extra::U16)),
-        252 => Some(("floorChange", Extra::Ignored)),
-        253 => Some(("noMoveAnimation", Extra::None)),
-        254 => Some(("chargeable", Extra::Ignored)),
-        _ => Some(("", Extra::Ignored)),
+    if id == 255 {
+        return None;
+    }
+    Some(
+        FLAGS_VLI
+            .iter()
+            .find(|(i, _, _)| *i == id)
+            .map(|(_, name, extra)| (*name, *extra))
+            // Unknown ids are accepted as payload-less flags.
+            .unwrap_or(("", Extra::Ignored)),
+    )
+}
+
+/// Which payload shape an attribute has, as exposed to the editor.
+fn kind_of(extra: Extra) -> AttrKind {
+    match extra {
+        Extra::None | Extra::OffsetLegacy | Extra::Ignored => AttrKind::None,
+        Extra::U16 | Extra::ChangedToExpire | Extra::Cyclopedia => AttrKind::U16,
+        Extra::U16x2 => AttrKind::U16x2,
+        Extra::Market => AttrKind::Market,
+        Extra::Bones => AttrKind::Bones,
+        Extra::NpcSale => AttrKind::Raw,
+        Extra::Str => AttrKind::Str,
+    }
+}
+
+/// Every attribute this file's layout can express (the editor's flag catalog).
+pub fn flag_specs(cfg: &DatConfig) -> Vec<FlagSpecInfo> {
+    if cfg.vli_attrs {
+        FLAGS_VLI
+            .iter()
+            .map(|(id, name, extra)| FlagSpecInfo {
+                id: *id,
+                name: name.to_string(),
+                kind: kind_of(*extra),
+            })
+            .collect()
+    } else {
+        flags_for_version(cfg.version)
+            .iter()
+            .map(|(id, name, extra)| FlagSpecInfo {
+                id: *id as u32,
+                name: name.to_string(),
+                kind: kind_of(*extra),
+            })
+            .collect()
+    }
+}
+
+/// Looks up the canonical name/shape of an attribute id in this file's layout.
+fn spec_for_id(cfg: &DatConfig, id: u32) -> Option<(&'static str, Extra)> {
+    if cfg.vli_attrs {
+        attr_spec_vli(id)
+    } else {
+        flags_for_version(cfg.version)
+            .iter()
+            .find(|(f, _, _)| *f as u32 == id)
+            .map(|(_, name, extra)| (*name, *extra))
     }
 }
 
@@ -455,15 +885,7 @@ pub struct OtfiSettings {
     pub frame_groups: Option<bool>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct DatParserConfig {
-    version: u32,
-    extended: bool,
-    frame_durations: bool,
-    frame_groups: bool,
-    /// Tibia 11+ varint-encoded attribute ids (0x80+ bytes are continuations, not flags).
-    vli_attrs: bool,
-}
+type DatParserConfig = DatConfig;
 
 /// Parses a .dat already read into memory: auto-detection retries several
 /// parser configs, so paying the file read once and scanning a slice keeps
@@ -471,6 +893,7 @@ struct DatParserConfig {
 struct DatReader<'a> {
     data: &'a [u8],
     pos: usize,
+    config: DatConfig,
     version: u32,
     extended: bool,
     frame_durations: bool,
@@ -502,6 +925,7 @@ impl<'a> DatReader<'a> {
         Self {
             data,
             pos: 0,
+            config,
             version: config.version,
             extended: config.extended,
             frame_durations: config.frame_durations,
@@ -573,98 +997,65 @@ impl<'a> DatReader<'a> {
         Ok(())
     }
 
-    fn apply_extra(&mut self, thing: &mut Thing, name: &str, extra: Extra) -> io::Result<()> {
+    /// Reads one attribute payload of the given shape into a typed `ThingAttr`
+    /// (id/name left blank). `raw` receives the exact bytes consumed.
+    fn read_attr_payload(&mut self, extra: Extra) -> io::Result<ThingAttr> {
+        let start = self.pos;
+        let mut attr = ThingAttr {
+            kind: kind_of(extra),
+            ..ThingAttr::default()
+        };
         match extra {
-            Extra::None => {
-                if !name.is_empty() {
-                    thing.props.push(ThingProp {
-                        name: name.to_string(),
-                        value: None,
-                    });
-                }
-            }
-            Extra::Ignored => {}
-            Extra::U16 => {
-                let v = self.read_u16()?;
-                if !name.is_empty() {
-                    thing.props.push(ThingProp {
-                        name: name.to_string(),
-                        value: Some(v.to_string()),
-                    });
-                }
+            Extra::None | Extra::Ignored | Extra::OffsetLegacy => {}
+            Extra::U16 | Extra::ChangedToExpire | Extra::Cyclopedia => {
+                attr.num = Some(self.read_u16()?);
             }
             Extra::U16x2 => {
-                let a = self.read_u16()?;
-                let b = self.read_u16()?;
-                if !name.is_empty() {
-                    thing.props.push(ThingProp {
-                        name: name.to_string(),
-                        value: Some(format!("{}, {}", a as i16, b as i16)),
-                    });
-                }
+                let a = self.read_u16()? as i16 as i32;
+                let b = self.read_u16()? as i16 as i32;
+                attr.pair = Some([a, b]);
             }
-            Extra::OffsetLegacy => thing.props.push(ThingProp {
-                name: name.to_string(),
-                value: Some("8, 8".to_string()),
-            }),
             Extra::Market => {
-                let category = self.read_u16()?;
-                let trade_as = self.read_u16()?;
-                let show_as = self.read_u16()?;
-                let market_name = self.read_string()?;
-                let profession = self.read_u16()?;
-                let level = self.read_u16()?;
-                thing.props.push(ThingProp {
-                    name: "market".to_string(),
-                    value: Some(format!(
-                        "\"{}\" cat {} tradeAs {} showAs {} prof {} lvl {}",
-                        market_name, category, trade_as, show_as, profession, level
-                    )),
+                attr.market = Some(MarketValue {
+                    category: self.read_u16()?,
+                    trade_as: self.read_u16()?,
+                    show_as: self.read_u16()?,
+                    name: self.read_string()?,
+                    profession: self.read_u16()?,
+                    level: self.read_u16()?,
                 });
-                thing.name = Some(market_name);
             }
             Extra::Bones => {
-                let mut parts = Vec::with_capacity(4);
+                let mut bones = Vec::with_capacity(4);
                 for _ in 0..4 {
-                    let x = self.read_u16()? as i16;
-                    let y = self.read_u16()? as i16;
-                    parts.push(format!("({}, {})", x, y));
+                    let x = self.read_u16()? as i16 as i32;
+                    let y = self.read_u16()? as i16 as i32;
+                    bones.push([x, y]);
                 }
-                thing.props.push(ThingProp {
-                    name: "bones".to_string(),
-                    value: Some(parts.join(" ")),
-                });
+                attr.bones = Some(bones);
             }
             Extra::NpcSale => {
                 self.read_npc_sale()?;
             }
-            Extra::ChangedToExpire => {
-                self.read_u16()?;
-            }
-            Extra::Cyclopedia => {
-                self.read_u16()?;
-            }
             Extra::Str => {
-                let s = self.read_string()?;
-                if !name.is_empty() {
-                    thing.props.push(ThingProp {
-                        name: name.to_string(),
-                        value: Some(s),
-                    });
-                }
+                attr.text = Some(self.read_string()?);
             }
         }
-        Ok(())
+        attr.raw = Some(self.data[start..self.pos].to_vec());
+        Ok(attr)
     }
 
     fn read_properties(&mut self, thing: &mut Thing) -> io::Result<()> {
         if self.vli_attrs {
             loop {
-                let attr = self.read_varint_u32()?;
-                let Some((name, extra)) = attr_spec_vli(attr) else {
+                let id = self.read_varint_u32()?;
+                let Some((name, extra)) = attr_spec_vli(id) else {
                     break;
                 };
-                self.apply_extra(thing, name, extra)?;
+                let mut attr = self.read_attr_payload(extra)?;
+                attr.id = id;
+                attr.name = name.to_string();
+                thing.attrs.push(attr);
             }
         } else {
             let table = flags_for_version(self.version);
@@ -684,9 +1075,13 @@ impl<'a> DatReader<'a> {
                     )
                 })?;
                 let (_, name, extra) = *spec;
-                self.apply_extra(thing, name, extra)?;
+                let mut attr = self.read_attr_payload(extra)?;
+                attr.id = flag as u32;
+                attr.name = name.to_string();
+                thing.attrs.push(attr);
             }
         }
+        derive_props(thing);
         Ok(())
     }
 
@@ -694,35 +1089,10 @@ impl<'a> DatReader<'a> {
         let has_frame_groups = self.frame_groups && thing.is_outfit;
         let group_count = if has_frame_groups { self.read_u8()? } else { 1 };
 
-        // OTClient stores multiple frame groups for creatures: group 0 = idle
-        // (the standing pose) and group 1 = moving (the walk cycle). We flatten
-        // them into one frame sequence for a single geometry. Groups can have
-        // DIFFERENT geometry, though — many creatures store a compact 1x1 idle
-        // group and a full 2x2 moving group (with the whole 8-frame walk). Since
-        // `sprite_slot` assumes one constant per-frame block, we anchor on the
-        // group with the LARGEST block (the full-size / moving animation, the one
-        // worth seeing) and concatenate every group that shares that block. This
-        // recovers the walk frames that an anchor-on-group-0 approach would drop
-        // for those creatures, while behaving identically when all groups share a
-        // block (the common case).
-        struct Grp {
-            width: u8,
-            height: u8,
-            exact_size: u8,
-            layers: u8,
-            pattern_x: u8,
-            pattern_y: u8,
-            pattern_z: u8,
-            frames: u8,
-            block: u32,
-            ids: Vec<u32>,
-        }
-        let mut groups: Vec<Grp> = Vec::with_capacity(group_count as usize);
+        let mut groups: Vec<FrameGroup> = Vec::with_capacity(group_count as usize);
 
         for _ in 0..group_count {
-            if has_frame_groups {
-                self.read_u8()?; // frame group type
-            }
+            let group_type = if has_frame_groups { self.read_u8()? } else { 0 };
 
             let width = self.read_u8()?;
             let height = self.read_u8()?;
@@ -738,23 +1108,40 @@ impl<'a> DatReader<'a> {
             let pattern_z = if self.version > 750 { self.read_u8()? } else { 1 };
             let frames = self.read_u8()?;
 
-            if frames > 1 && self.frame_durations {
-                self.read_u8()?; // animation mode
-                self.read_u32()?; // loop count
-                self.read_u8()?; // start frame
+            let animation = if frames > 1 && self.frame_durations {
+                let mode = self.read_u8()?;
+                let loop_count = self.read_u32()? as i32;
+                let start_frame = self.read_u8()? as i8;
+                let mut durations = Vec::with_capacity(frames as usize);
                 for _ in 0..frames {
-                    self.read_u32()?; // min duration
-                    self.read_u32()?; // max duration
+                    let min = self.read_u32()?;
+                    let max = self.read_u32()?;
+                    durations.push([min, max]);
                 }
-            }
+                Some(Animation {
+                    mode,
+                    loop_count,
+                    start_frame,
+                    durations,
+                })
+            } else {
+                None
+            };
 
-            let block = width as u32
-                * height as u32
-                * layers as u32
-                * pattern_x as u32
-                * pattern_y as u32
-                * pattern_z as u32;
-            let total = block * frames as u32;
+            let mut group = FrameGroup {
+                group_type,
+                width,
+                height,
+                exact_size,
+                layers,
+                pattern_x,
+                pattern_y,
+                pattern_z,
+                frames,
+                animation,
+                sprite_index: Vec::new(),
+            };
+            let total = group.total();
             // A zero-size group (e.g. a deprecated/gap item id) is a legitimate
             // empty entry, not a version-detection mismatch.
             if total > 4096 {
@@ -766,7 +1153,7 @@ impl<'a> DatReader<'a> {
 
             let id_width = if self.extended { 4 } else { 2 };
             let id_bytes = self.take(total as usize * id_width)?;
-            let ids: Vec<u32> = id_bytes
+            group.sprite_index = id_bytes
                 .chunks_exact(id_width)
                 .map(|b| {
                     if self.extended {
@@ -777,49 +1164,11 @@ impl<'a> DatReader<'a> {
                 })
                 .collect();
 
-            groups.push(Grp {
-                width,
-                height,
-                exact_size,
-                layers,
-                pattern_x,
-                pattern_y,
-                pattern_z,
-                frames,
-                block,
-                ids,
-            });
+            groups.push(group);
         }
 
-        // Anchor on the largest-block group (ties keep the earliest, i.e. idle).
-        let base_idx = groups
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, g)| g.block)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-
-        if let Some(base) = groups.get(base_idx) {
-            thing.width = base.width;
-            thing.height = base.height;
-            thing.exact_size = base.exact_size;
-            thing.layers = base.layers;
-            thing.pattern_x = base.pattern_x;
-            thing.pattern_y = base.pattern_y;
-            thing.pattern_z = base.pattern_z;
-            let base_block = base.block;
-
-            let mut merged: Vec<u32> = Vec::new();
-            let mut total_frames: u32 = 0;
-            for g in &groups {
-                if g.block == base_block {
-                    merged.extend_from_slice(&g.ids);
-                    total_frames += g.frames as u32;
-                }
-            }
-            thing.frames = total_frames.clamp(1, 255) as u8;
-            thing.sprite_index = merged;
-        }
+        thing.groups = groups;
+        merge_groups(thing);
         Ok(())
     }
 
@@ -838,6 +1187,8 @@ impl<'a> DatReader<'a> {
             props: Vec::new(),
             name: None,
             is_outfit,
+            attrs: Vec::new(),
+            groups: Vec::new(),
         };
         self.read_properties(&mut thing)?;
         self.read_texture_patterns(&mut thing)?;
@@ -911,13 +1262,308 @@ impl<'a> DatReader<'a> {
                 outfit_count: outfits_count as u32,
                 effect_count: effects_count as u32,
                 missile_count: missiles_count as u32,
+                config: self.config,
             },
             items,
             outfits,
             effects,
             missiles,
+            config: self.config,
+            dirty: false,
         })
     }
+}
+
+// ---------- Writer ----------
+
+/// Serializes a `DatFile` back to bytes with the layout it was parsed with.
+/// Untouched things reproduce their original bytes exactly: attributes keep
+/// their file order and original payloads, frame groups keep their animation
+/// data, and nothing is normalised or dropped.
+pub struct DatWriter {
+    out: Vec<u8>,
+    cfg: DatConfig,
+}
+
+impl DatWriter {
+    pub fn new(cfg: DatConfig) -> Self {
+        Self {
+            out: Vec::new(),
+            cfg,
+        }
+    }
+
+    fn u8(&mut self, v: u8) {
+        self.out.push(v);
+    }
+
+    fn u16(&mut self, v: u16) {
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn varint(&mut self, mut v: u32) {
+        loop {
+            let byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v == 0 {
+                self.out.push(byte);
+                return;
+            }
+            self.out.push(byte | 0x80);
+        }
+    }
+
+    pub fn write_attrs(&mut self, t: &Thing) -> Result<(), String> {
+        for a in &t.attrs {
+            if self.cfg.vli_attrs {
+                if a.id == 255 {
+                    return Err("attribute id 255 is the terminator".to_string());
+                }
+                self.varint(a.id);
+            } else {
+                if a.id > 0xFE {
+                    return Err(format!("attribute id {} does not fit a flag byte", a.id));
+                }
+                self.u8(a.id as u8);
+            }
+            let payload = encode_attr_payload(a)?;
+            self.out.extend_from_slice(&payload);
+        }
+        if self.cfg.vli_attrs {
+            self.varint(255);
+        } else {
+            self.u8(0xFF);
+        }
+        Ok(())
+    }
+
+    pub fn write_groups(&mut self, t: &Thing) -> Result<(), String> {
+        let has_frame_groups = self.cfg.frame_groups && t.is_outfit;
+        if has_frame_groups {
+            if t.groups.len() > 255 {
+                return Err("too many frame groups".to_string());
+            }
+            self.u8(t.groups.len() as u8);
+        } else if t.groups.len() != 1 {
+            return Err(format!(
+                "thing {} has {} frame groups but the file stores one",
+                t.id,
+                t.groups.len()
+            ));
+        }
+        for g in &t.groups {
+            if has_frame_groups {
+                self.u8(g.group_type);
+            }
+            self.u8(g.width);
+            self.u8(g.height);
+            if g.width > 1 || g.height > 1 {
+                self.u8(g.exact_size);
+            }
+            self.u8(g.layers);
+            self.u8(g.pattern_x);
+            self.u8(g.pattern_y);
+            if self.cfg.version > 750 {
+                self.u8(g.pattern_z);
+            }
+            self.u8(g.frames);
+
+            if g.frames > 1 && self.cfg.frame_durations {
+                let default_anim = Animation {
+                    mode: 0,
+                    loop_count: 0,
+                    start_frame: 0,
+                    durations: Vec::new(),
+                };
+                let anim = g.animation.as_ref().unwrap_or(&default_anim);
+                self.u8(anim.mode);
+                self.u32(anim.loop_count as u32);
+                self.u8(anim.start_frame as u8);
+                for f in 0..g.frames as usize {
+                    let [min, max] = anim.durations.get(f).copied().unwrap_or([500, 500]);
+                    self.u32(min);
+                    self.u32(max);
+                }
+            }
+
+            if g.sprite_index.len() != g.total() as usize {
+                return Err(format!(
+                    "thing {}: sprite index has {} entries, geometry needs {}",
+                    t.id,
+                    g.sprite_index.len(),
+                    g.total()
+                ));
+            }
+            for &sid in &g.sprite_index {
+                if self.cfg.extended {
+                    self.u32(sid);
+                } else {
+                    if sid > 0xFFFF {
+                        return Err(format!(
+                            "thing {}: sprite id {} needs an extended (u32) .dat",
+                            t.id, sid
+                        ));
+                    }
+                    self.u16(sid as u16);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_thing(&mut self, t: &Thing) -> Result<(), String> {
+        self.write_attrs(t)?;
+        self.write_groups(t)
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        self.out
+    }
+}
+
+/// Encodes an attribute's payload from its typed value. Bytes go straight into
+/// the writer, so this is only used when the original bytes can't be reused.
+fn encode_attr_typed(a: &ThingAttr) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let push_str = |out: &mut Vec<u8>, s: &str| -> Result<(), String> {
+        let bytes = s.as_bytes();
+        if bytes.len() > 0xFFFF {
+            return Err("string too long".to_string());
+        }
+        out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(bytes);
+        Ok(())
+    };
+    match a.kind {
+        AttrKind::None => {}
+        AttrKind::U16 => {
+            let v = a
+                .num
+                .ok_or_else(|| format!("attribute {} needs a value", a.name))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        AttrKind::U16x2 => {
+            let [x, y] = a
+                .pair
+                .ok_or_else(|| format!("attribute {} needs two values", a.name))?;
+            out.extend_from_slice(&(x as i16 as u16).to_le_bytes());
+            out.extend_from_slice(&(y as i16 as u16).to_le_bytes());
+        }
+        AttrKind::Market => {
+            let m = a
+                .market
+                .as_ref()
+                .ok_or_else(|| "market attribute needs its fields".to_string())?;
+            out.extend_from_slice(&m.category.to_le_bytes());
+            out.extend_from_slice(&m.trade_as.to_le_bytes());
+            out.extend_from_slice(&m.show_as.to_le_bytes());
+            push_str(&mut out, &m.name)?;
+            out.extend_from_slice(&m.profession.to_le_bytes());
+            out.extend_from_slice(&m.level.to_le_bytes());
+        }
+        AttrKind::Bones => {
+            let b = a
+                .bones
+                .as_ref()
+                .ok_or_else(|| "bones attribute needs four points".to_string())?;
+            if b.len() != 4 {
+                return Err("bones attribute needs exactly four points".to_string());
+            }
+            for [x, y] in b {
+                out.extend_from_slice(&(*x as i16 as u16).to_le_bytes());
+                out.extend_from_slice(&(*y as i16 as u16).to_le_bytes());
+            }
+        }
+        AttrKind::Str => {
+            let s = a
+                .text
+                .as_ref()
+                .ok_or_else(|| format!("attribute {} needs text", a.name))?;
+            push_str(&mut out, s)?;
+        }
+        AttrKind::Raw => {
+            out.extend_from_slice(a.raw.as_deref().unwrap_or(&[]));
+        }
+    }
+    Ok(out)
+}
+
+/// Reader shape used to re-decode a payload of a given kind (for the
+/// "reuse original bytes if the value is unchanged" check).
+fn extra_for_kind(kind: AttrKind) -> Extra {
+    match kind {
+        AttrKind::None => Extra::None,
+        AttrKind::U16 => Extra::U16,
+        AttrKind::U16x2 => Extra::U16x2,
+        AttrKind::Market => Extra::Market,
+        AttrKind::Bones => Extra::Bones,
+        AttrKind::Str => Extra::Str,
+        AttrKind::Raw => Extra::NpcSale,
+    }
+}
+
+/// Payload bytes for an attribute: the original bytes when the typed value
+/// still decodes to the same thing (so non-canonical encodings such as
+/// non-UTF-8 strings survive untouched), otherwise a fresh encoding.
+fn encode_attr_payload(a: &ThingAttr) -> Result<Vec<u8>, String> {
+    if a.kind == AttrKind::Raw {
+        return Ok(a.raw.clone().unwrap_or_default());
+    }
+    if let Some(raw) = &a.raw {
+        let dummy = DatConfig {
+            version: 1098,
+            extended: true,
+            frame_durations: false,
+            frame_groups: false,
+            vli_attrs: false,
+        };
+        let mut r = DatReader::new(raw, dummy);
+        if let Ok(decoded) = r.read_attr_payload(extra_for_kind(a.kind)) {
+            let same = r.pos == raw.len()
+                && decoded.num == a.num
+                && decoded.pair == a.pair
+                && decoded.text == a.text
+                && decoded.market == a.market
+                && decoded.bones == a.bones;
+            if same {
+                return Ok(raw.clone());
+            }
+        }
+    }
+    encode_attr_typed(a)
+}
+
+pub fn write_dat(file: &DatFile) -> Result<Vec<u8>, String> {
+    let mut w = DatWriter::new(file.config);
+    let items_last = 99 + file.items.len();
+    if items_last > 0xFFFF
+        || file.outfits.len() > 0xFFFF
+        || file.effects.len() > 0xFFFF
+        || file.missiles.len() > 0xFFFF
+    {
+        return Err("too many things for a .dat header".to_string());
+    }
+    w.u32(file.info.signature);
+    w.u16(items_last as u16);
+    w.u16(file.outfits.len() as u16);
+    w.u16(file.effects.len() as u16);
+    w.u16(file.missiles.len() as u16);
+    for (label, list) in [
+        ("item", &file.items),
+        ("outfit", &file.outfits),
+        ("effect", &file.effects),
+        ("missile", &file.missiles),
+    ] {
+        for t in list {
+            w.write_thing(t)
+                .map_err(|e| format!("{} {}: {}", label, t.id, e))?;
+        }
+    }
+    Ok(w.finish())
 }
 
 /// Dat signatures from ObjectBuilder `versions.xml` (newest version first per signature).
@@ -1200,6 +1846,202 @@ pub fn open_dat_auto(path: &str, force_version: Option<u32>) -> Result<DatFile, 
         "Could not auto-detect .dat version (signature 0x{:X}); no known layout parses cleanly. Last error: {}",
         signature, last_err
     ))
+}
+
+// ---------- Sprite replacement (editor) ----------
+
+/// Slot index inside one frame group's sprite index (same layout as `sprite_slot`).
+#[allow(clippy::too_many_arguments)]
+fn group_slot(g: &FrameGroup, frame: u32, pz: u32, py: u32, px: u32, layer: u32, ty: u32, tx: u32) -> usize {
+    ((((((frame * g.pattern_z as u32 + pz) * g.pattern_y as u32 + py) * g.pattern_x as u32 + px)
+        * g.layers as u32
+        + layer)
+        * g.height as u32
+        + ty)
+        * g.width as u32
+        + tx) as usize
+}
+
+/// Changes a group's tile footprint, keeping every sprite that still fits at
+/// its (frame, pattern, layer, tile) position and blanking the new tiles.
+fn resize_group(g: &mut FrameGroup, new_w: u8, new_h: u8) {
+    let old = g.clone();
+    g.width = new_w;
+    g.height = new_h;
+    g.exact_size = if new_w > 1 || new_h > 1 {
+        32 * new_w.max(new_h)
+    } else {
+        32
+    };
+    let mut index = vec![0u32; g.total() as usize];
+    for f in 0..g.frames as u32 {
+        for pz in 0..g.pattern_z as u32 {
+            for py in 0..g.pattern_y as u32 {
+                for px in 0..g.pattern_x as u32 {
+                    for l in 0..g.layers as u32 {
+                        for ty in 0..(new_h as u32).min(old.height as u32) {
+                            for tx in 0..(new_w as u32).min(old.width as u32) {
+                                let from = group_slot(&old, f, pz, py, px, l, ty, tx);
+                                let to = group_slot(g, f, pz, py, px, l, ty, tx);
+                                index[to] = old.sprite_index.get(from).copied().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g.sprite_index = index;
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceOutcome {
+    pub thing: Thing,
+    /// The thing's tile footprint was changed to match the image.
+    pub resized: bool,
+    /// Whether the image was treated as the whole spritesheet.
+    pub whole_sheet: bool,
+    /// Sprites overwritten in place (they were only used by this slot).
+    pub replaced_in_place: u32,
+    /// Sprites appended to the .spr (shared or empty slots got fresh ids).
+    pub allocated: u32,
+    pub sprite_count: u32,
+}
+
+/// Applies an RGBA image to a thing. An image the size of the thing's cell
+/// (width×height tiles) replaces the cell at (frame, px, py, pz, layer); an
+/// image the size of the whole spritesheet replaces every cell in sheet
+/// layout; any other tile-aligned size first resizes the thing to that
+/// footprint and then replaces the cell. Sprites used only by the affected slot
+/// are overwritten in place; otherwise a new sprite id is allocated so other
+/// things keep their appearance.
+#[allow(clippy::too_many_arguments)]
+pub fn replace_thing_sprites(
+    dat: &mut DatFile,
+    spr: &mut SprManager,
+    spr_path: &str,
+    cat: Category,
+    id: u32,
+    frame: u32,
+    px: u32,
+    py: u32,
+    pz: u32,
+    layer: u32,
+    rgba: &[u8],
+    w_px: u32,
+    h_px: u32,
+    transparent: bool,
+) -> Result<ReplaceOutcome, String> {
+    let tile = spr.sprite_size(spr_path)? as u32;
+    if w_px == 0 || h_px == 0 || w_px % tile != 0 || h_px % tile != 0 {
+        return Err(format!(
+            "image is {}×{} px; it must be a multiple of {}×{}",
+            w_px, h_px, tile, tile
+        ));
+    }
+    if rgba.len() != (w_px * h_px * 4) as usize {
+        return Err("image buffer size mismatch".to_string());
+    }
+    let tw = w_px / tile;
+    let th = h_px / tile;
+    if tw > 255 || th > 255 {
+        return Err("image is too large for a thing footprint".to_string());
+    }
+
+    let usage = dat.sprite_usage();
+    let cfg = dat.config;
+    let thing = dat
+        .thing_mut(cat, id)
+        .ok_or_else(|| format!("unknown thing id {}", id))?;
+    let (gi, local_frame) =
+        merged_frame_to_group(thing, frame).ok_or_else(|| format!("frame {} out of range", frame))?;
+    let mut candidate = thing.clone();
+    let g = &mut candidate.groups[gi];
+    if px >= g.pattern_x as u32 || py >= g.pattern_y as u32 || pz >= g.pattern_z as u32 || layer >= g.layers as u32 {
+        return Err("pattern or layer out of range".to_string());
+    }
+
+    // Cells to fill: (frame, px, py, pz, layer, image x origin, image y origin).
+    let mut cells: Vec<(u32, u32, u32, u32, u32, u32, u32)> = Vec::new();
+    let cell_w = g.width as u32 * tile;
+    let cell_h = g.height as u32 * tile;
+    let sheet_w = g.pattern_x as u32 * g.layers as u32 * cell_w;
+    let sheet_h = g.pattern_y as u32 * g.frames as u32 * g.pattern_z as u32 * cell_h;
+    let mut resized = false;
+    let mut whole_sheet = false;
+    if tw == g.width as u32 && th == g.height as u32 {
+        cells.push((local_frame, px, py, pz, layer, 0, 0));
+    } else if w_px == sheet_w && h_px == sheet_h {
+        whole_sheet = true;
+        for f in 0..g.frames as u32 {
+            for z in 0..g.pattern_z as u32 {
+                for y in 0..g.pattern_y as u32 {
+                    for x in 0..g.pattern_x as u32 {
+                        for l in 0..g.layers as u32 {
+                            let ox = (x * g.layers as u32 + l) * cell_w;
+                            let oy = ((z * g.pattern_y as u32 + y) * g.frames as u32 + f) * cell_h;
+                            cells.push((f, x, y, z, l, ox, oy));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        resize_group(g, tw as u8, th as u8);
+        resized = true;
+        cells.push((local_frame, px, py, pz, layer, 0, 0));
+    }
+    validate_thing(&candidate, &cfg)?;
+    let g = &mut candidate.groups[gi];
+
+    let mut replaced_in_place = 0u32;
+    let mut allocated = 0u32;
+    let tile_us = tile as usize;
+    let mut tile_buf = vec![0u8; tile_us * tile_us * 4];
+    for (f, x, y, z, l, ox, oy) in cells {
+        for r in 0..g.height as u32 {
+            for c in 0..g.width as u32 {
+                // Tile (0,0) of the sprite index is the bottom-right corner.
+                let tx = g.width as u32 - 1 - c;
+                let ty = g.height as u32 - 1 - r;
+                let slot = group_slot(g, f, z, y, x, l, ty, tx);
+                let img_x = (ox + c * tile) as usize;
+                let img_y = (oy + r * tile) as usize;
+                for row in 0..tile_us {
+                    let src = ((img_y + row) * w_px as usize + img_x) * 4;
+                    let dst = row * tile_us * 4;
+                    tile_buf[dst..dst + tile_us * 4].copy_from_slice(&rgba[src..src + tile_us * 4]);
+                }
+                let compressed = crate::spr::compress_rgba(&tile_buf, tile_us, transparent);
+                let old = g.sprite_index[slot];
+                let new_id = if compressed.is_empty() {
+                    0
+                } else if old != 0 && usage.get(&old).copied().unwrap_or(0) == 1 {
+                    spr.set_sprite(spr_path, old, compressed)?;
+                    replaced_in_place += 1;
+                    old
+                } else {
+                    allocated += 1;
+                    spr.add_sprite(spr_path, compressed)?
+                };
+                g.sprite_index[slot] = new_id;
+            }
+        }
+    }
+
+    merge_groups(&mut candidate);
+    *thing = candidate.clone();
+    dat.dirty = true;
+    let sprite_count = spr.info(spr_path)?.sprite_count;
+    Ok(ReplaceOutcome {
+        thing: candidate,
+        resized,
+        whole_sheet,
+        replaced_in_place,
+        allocated,
+        sprite_count,
+    })
 }
 
 // ---------- Composition ----------
@@ -1875,6 +2717,43 @@ impl DatManager {
             .get(path)
             .ok_or_else(|| format!("DAT file not open: {}", path))
     }
+
+    pub fn file_mut(&mut self, path: &str) -> Result<&mut DatFile, String> {
+        self.files
+            .get_mut(path)
+            .ok_or_else(|| format!("DAT file not open: {}", path))
+    }
+
+    pub fn is_dirty(&self, path: &str) -> bool {
+        self.files.get(path).map_or(false, |f| f.dirty)
+    }
+
+    /// Writes the in-memory file back to `path` (atomically via a temp file)
+    /// and clears its dirty flag.
+    pub fn save(&mut self, path: &str) -> Result<(), String> {
+        let file = self.file_mut(path)?;
+        let bytes = write_dat(file)?;
+        write_atomic(path, &bytes)?;
+        file.dirty = false;
+        Ok(())
+    }
+}
+
+/// Writes `bytes` to a sibling temp file and renames it over `path`, so a
+/// failed write never leaves a truncated client file behind.
+pub fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let target = std::path::Path::new(path);
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid path: {}", path))?;
+    let tmp = target.with_file_name(format!(".{}.sprx-tmp", name));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed to replace {}: {}", path, e));
+    }
+    Ok(())
 }
 
 pub type DatManagerState = Arc<RwLock<DatManager>>;

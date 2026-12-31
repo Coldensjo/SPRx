@@ -37,6 +37,11 @@ pub struct SprFileReader {
     info: SprInfo,
     header_size: usize,
     sprite_size: usize,
+    /// Number of sprites in the original file (the address table on disk).
+    original_count: u32,
+    /// In-memory edits: sprite id -> compressed pixel run (empty = blank sprite).
+    /// Ids above `original_count` are newly allocated sprites.
+    overlay: HashMap<u32, Vec<u8>>,
 }
 
 /// Sprite edge length. Every supported client (classic Tibia, Realera, Realesta,
@@ -126,6 +131,8 @@ impl SprFileReader {
             },
             header_size,
             sprite_size,
+            original_count: sprite_count,
+            overlay: HashMap::new(),
         })
     }
 
@@ -137,6 +144,10 @@ impl SprFileReader {
         &self.info
     }
 
+    pub fn is_dirty(&self) -> bool {
+        !self.overlay.is_empty()
+    }
+
     /// One byte per sprite id (1..=count): 1 if the sprite has pixel data, 0 if empty.
     pub fn read_flags(&self) -> Result<Vec<u8>, String> {
         let count = self.info.sprite_count as usize;
@@ -146,39 +157,177 @@ impl SprFileReader {
             let addr = u32::from_le_bytes(entry.try_into().unwrap());
             *flag = (addr != 0) as u8;
         }
+        for (&id, pixels) in &self.overlay {
+            if let Some(flag) = flags.get_mut(id as usize - 1) {
+                *flag = (!pixels.is_empty()) as u8;
+            }
+        }
         Ok(flags)
     }
 
+    /// Address-table entry of an original sprite (0 = empty), or None when the
+    /// id is beyond the on-disk table.
+    fn original_addr(&self, id: u32) -> Option<usize> {
+        if id == 0 || id > self.original_count {
+            return None;
+        }
+        let off = self.header_size + (id as usize - 1) * 4;
+        self.data
+            .get(off..off + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+    }
+
+    /// Byte range of the whole on-disk blob at `addr` (3 color-key bytes, u16
+    /// length, pixel run), or None when the entry is malformed/truncated.
+    fn blob_range(&self, addr: usize) -> Option<std::ops::Range<usize>> {
+        if addr == 0 {
+            return None;
+        }
+        let length = u16::from_le_bytes(self.data.get(addr + 3..addr + 5)?.try_into().unwrap()) as usize;
+        let end = addr + 5 + length;
+        if end > self.data.len() {
+            return None;
+        }
+        // A zero-length run is a legitimate (blank) entry some files carry;
+        // it is kept on write so the file round-trips.
+        Some(addr..end)
+    }
+
     /// Extracts one sprite's compressed pixel run by slicing the in-memory
-    /// file. Malformed entries (address or length out of bounds) come back
-    /// empty, matching the old reader's skip-on-truncation behavior.
+    /// file (or the edit overlay). Malformed entries (address or length out
+    /// of bounds) come back empty, matching the old reader's skip-on-truncation
+    /// behavior.
     fn sprite_data(&self, id: u32) -> SpriteData {
         let empty = SpriteData {
             id,
             is_empty: true,
             compressed_pixels: Vec::new(),
         };
-        let off = self.header_size + (id as usize - 1) * 4;
-        let addr = match self.data.get(off..off + 4) {
-            Some(b) => u32::from_le_bytes(b.try_into().unwrap()) as usize,
-            None => return empty,
-        };
-        if addr == 0 {
-            return empty;
-        }
-        // addr points at 3 color-key bytes, then a u16 data length, then the data.
-        let length = match self.data.get(addr + 3..addr + 5) {
-            Some(b) => u16::from_le_bytes(b.try_into().unwrap()) as usize,
-            None => return empty,
-        };
-        match self.data.get(addr + 5..addr + 5 + length) {
-            Some(pixels) if length > 0 => SpriteData {
+        if let Some(pixels) = self.overlay.get(&id) {
+            if pixels.is_empty() {
+                return empty;
+            }
+            return SpriteData {
                 id,
                 is_empty: false,
-                compressed_pixels: pixels.to_vec(),
+                compressed_pixels: pixels.clone(),
+            };
+        }
+        let Some(addr) = self.original_addr(id) else {
+            return empty;
+        };
+        // addr points at 3 color-key bytes, then a u16 data length, then the data.
+        match self.blob_range(addr) {
+            Some(range) if range.len() > 5 => SpriteData {
+                id,
+                is_empty: false,
+                compressed_pixels: self.data[range.start + 5..range.end].to_vec(),
             },
             _ => empty,
         }
+    }
+
+    /// Replaces a sprite's pixel run in memory (empty = blank sprite).
+    pub fn set_sprite(&mut self, id: u32, compressed: Vec<u8>) -> Result<(), String> {
+        if id == 0 || id > self.info.sprite_count {
+            return Err(format!("sprite id {} is out of range", id));
+        }
+        if compressed.len() > 0xFFFF {
+            return Err("compressed sprite exceeds 64 KiB".to_string());
+        }
+        self.overlay.insert(id, compressed);
+        Ok(())
+    }
+
+    /// Appends a new sprite and returns its id.
+    pub fn add_sprite(&mut self, compressed: Vec<u8>) -> Result<u32, String> {
+        let limit = if self.info.extended { u32::MAX - 1 } else { 0xFFFE };
+        if self.info.sprite_count >= limit {
+            return Err("sprite table is full for this file format".to_string());
+        }
+        if compressed.len() > 0xFFFF {
+            return Err("compressed sprite exceeds 64 KiB".to_string());
+        }
+        let id = self.info.sprite_count + 1;
+        self.info.sprite_count = id;
+        self.overlay.insert(id, compressed);
+        Ok(id)
+    }
+
+    /// Serializes the file with edits applied. Every untouched sprite keeps its
+    /// original bytes and relative order (shared blobs stay shared); only the
+    /// data of replaced sprites is dropped, and new data is appended at the end.
+    /// A file with no edits reproduces itself byte-for-byte.
+    pub fn write_bytes(&self) -> Result<Vec<u8>, String> {
+        let count = self.info.sprite_count;
+        if !self.info.extended && count > 0xFFFE {
+            return Err("sprite count exceeds the 16-bit .spr header".to_string());
+        }
+        let data_start = self.header_size + count as usize * 4;
+
+        // Original blobs still referenced by an unedited id, in file order.
+        let mut kept: Vec<usize> = (1..=self.original_count)
+            .filter(|id| !self.overlay.contains_key(id))
+            .filter_map(|id| self.original_addr(id))
+            .filter(|&addr| self.blob_range(addr).is_some())
+            .collect();
+        kept.sort_unstable();
+        kept.dedup();
+
+        let mut new_addr: HashMap<usize, u32> = HashMap::with_capacity(kept.len());
+        let mut cursor = data_start;
+        for &addr in &kept {
+            new_addr.insert(addr, cursor as u32);
+            cursor += self.blob_range(addr).map_or(0, |r| r.len());
+        }
+        let mut overlay_ids: Vec<u32> = self.overlay.keys().copied().collect();
+        overlay_ids.sort_unstable();
+        let mut overlay_addr: HashMap<u32, u32> = HashMap::with_capacity(overlay_ids.len());
+        for &id in &overlay_ids {
+            let pixels = &self.overlay[&id];
+            if !pixels.is_empty() {
+                overlay_addr.insert(id, cursor as u32);
+                cursor += 5 + pixels.len();
+            }
+        }
+        if cursor > u32::MAX as usize {
+            return Err(".spr would exceed 4 GiB".to_string());
+        }
+
+        let mut out = Vec::with_capacity(cursor);
+        out.extend_from_slice(&self.info.signature.to_le_bytes());
+        if self.info.extended {
+            out.extend_from_slice(&count.to_le_bytes());
+        } else {
+            out.extend_from_slice(&(count as u16).to_le_bytes());
+        }
+        for id in 1..=count {
+            let addr = if let Some(a) = overlay_addr.get(&id) {
+                *a
+            } else if self.overlay.contains_key(&id) {
+                0
+            } else {
+                self.original_addr(id)
+                    .and_then(|a| new_addr.get(&a).copied())
+                    .unwrap_or(0)
+            };
+            out.extend_from_slice(&addr.to_le_bytes());
+        }
+        debug_assert_eq!(out.len(), data_start);
+        for &addr in &kept {
+            let range = self.blob_range(addr).unwrap();
+            out.extend_from_slice(&self.data[range]);
+        }
+        for &id in &overlay_ids {
+            let pixels = &self.overlay[&id];
+            if pixels.is_empty() {
+                continue;
+            }
+            out.extend_from_slice(&[0xFF, 0x00, 0xFF]);
+            out.extend_from_slice(&(pixels.len() as u16).to_le_bytes());
+            out.extend_from_slice(pixels);
+        }
+        Ok(out)
     }
 
     pub fn read_sprites_list(&self, ids: &[u32]) -> Result<Vec<SpriteData>, String> {
@@ -266,6 +415,49 @@ pub fn decompress_to_rgba(compressed: &[u8], transparent: bool) -> Vec<u8> {
     decompress_to_rgba_sized(compressed, transparent, SPRITE_SIZE)
 }
 
+/// Inverse of `decompress_to_rgba_sized`: RLE-encodes a `size`x`size` RGBA
+/// tile as (transparent run, colored run, pixels…) pairs, writing 4 channels
+/// for RGBA files and 3 for classic ones. Trailing transparent pixels are
+/// omitted, and a fully transparent tile yields an empty run (= blank sprite).
+pub fn compress_rgba(rgba: &[u8], size: usize, transparent: bool) -> Vec<u8> {
+    let n = size * size;
+    debug_assert_eq!(rgba.len(), n * 4);
+    let is_clear = |i: usize| {
+        let a = rgba[i * 4 + 3];
+        if transparent {
+            a == 0
+        } else {
+            a < 128
+        }
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let mut clear = 0usize;
+        while i < n && is_clear(i) {
+            clear += 1;
+            i += 1;
+        }
+        let colored_start = i;
+        while i < n && !is_clear(i) {
+            i += 1;
+        }
+        let colored = i - colored_start;
+        if colored == 0 {
+            break; // only transparent pixels remain
+        }
+        out.extend_from_slice(&(clear as u16).to_le_bytes());
+        out.extend_from_slice(&(colored as u16).to_le_bytes());
+        for p in colored_start..colored_start + colored {
+            out.extend_from_slice(&rgba[p * 4..p * 4 + 3]);
+            if transparent {
+                out.push(rgba[p * 4 + 3]);
+            }
+        }
+    }
+    out
+}
+
 pub struct SprManager {
     readers: HashMap<String, SprFileReader>,
 }
@@ -296,6 +488,47 @@ impl SprManager {
         self.readers
             .get(path)
             .ok_or_else(|| format!("SPR file not open: {}", path))
+    }
+
+    fn reader_mut(&mut self, path: &str) -> Result<&mut SprFileReader, String> {
+        self.readers
+            .get_mut(path)
+            .ok_or_else(|| format!("SPR file not open: {}", path))
+    }
+
+    pub fn info(&self, path: &str) -> Result<SprInfo, String> {
+        Ok(self.reader(path)?.get_info().clone())
+    }
+
+    pub fn is_dirty(&self, path: &str) -> bool {
+        self.readers.get(path).map_or(false, SprFileReader::is_dirty)
+    }
+
+    pub fn set_sprite(&mut self, path: &str, id: u32, compressed: Vec<u8>) -> Result<(), String> {
+        self.reader_mut(path)?.set_sprite(id, compressed)
+    }
+
+    pub fn add_sprite(&mut self, path: &str, compressed: Vec<u8>) -> Result<u32, String> {
+        self.reader_mut(path)?.add_sprite(compressed)
+    }
+
+    /// Serializes an open file with its in-memory edits applied.
+    pub fn write_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.reader(path)?.write_bytes()
+    }
+
+    /// Writes the edited file back to disk (atomically) and reloads it so the
+    /// overlay is folded into the on-disk data.
+    pub fn save(&mut self, path: &str) -> Result<SprInfo, String> {
+        let (bytes, extended) = {
+            let reader = self.reader(path)?;
+            (reader.write_bytes()?, reader.get_info().extended)
+        };
+        crate::dat::write_atomic(path, &bytes)?;
+        let reader = SprFileReader::open(path, Some(extended))?;
+        let info = reader.get_info().clone();
+        self.readers.insert(path.to_string(), reader);
+        Ok(info)
     }
 
     pub fn read_flags(&self, path: &str) -> Result<Vec<u8>, String> {
