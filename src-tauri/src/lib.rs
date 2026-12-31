@@ -8,9 +8,301 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use dat::{Category, DatInfo, DatManager, DatManagerState};
+use itemsxml::{XmlManager, XmlManagerState};
+use otb::{OtbManager, OtbManagerState};
 use serde::Serialize;
 use spr::{SprInfo, SprManager, SprManagerState};
 use tauri::State;
+
+// ---------- Editing ----------
+
+#[tauri::command]
+fn open_otb(state: State<OtbManagerState>, path: String) -> Result<otb::OtbInfo, String> {
+    let mut manager = state.write().map_err(|e| format!("lock: {e}"))?;
+    manager.open_file(path)
+}
+
+#[tauri::command]
+fn close_otb(state: State<OtbManagerState>, path: String) -> Result<(), String> {
+    let mut manager = state.write().map_err(|e| format!("lock: {e}"))?;
+    manager.close_file(&path);
+    Ok(())
+}
+
+#[tauri::command]
+fn open_items_xml(state: State<XmlManagerState>, path: String) -> Result<itemsxml::XmlInfo, String> {
+    let mut manager = state.write().map_err(|e| format!("lock: {e}"))?;
+    manager.open_file(path)
+}
+
+#[tauri::command]
+fn close_items_xml(state: State<XmlManagerState>, path: String) -> Result<(), String> {
+    let mut manager = state.write().map_err(|e| format!("lock: {e}"))?;
+    manager.close_file(&path);
+    Ok(())
+}
+
+/// Attribute catalog for the open .dat's client version (the editor's flag list).
+#[tauri::command]
+fn get_flag_specs(state: State<DatManagerState>, path: String) -> Result<Vec<dat::FlagSpecInfo>, String> {
+    let manager = state.read().map_err(|e| format!("lock: {e}"))?;
+    let file = manager.file(&path)?;
+    Ok(dat::flag_specs(&file.config))
+}
+
+/// Replaces a thing's attributes and frame groups (validated against the file
+/// layout) and returns the refreshed thing.
+#[tauri::command]
+fn update_thing(
+    state: State<DatManagerState>,
+    path: String,
+    category: String,
+    id: u32,
+    attrs: Vec<dat::ThingAttr>,
+    groups: Vec<dat::FrameGroup>,
+) -> Result<dat::Thing, String> {
+    let cat =
+        Category::parse(&category).ok_or_else(|| format!("invalid category: {}", category))?;
+    let mut manager = state.write().map_err(|e| format!("lock: {e}"))?;
+    let file = manager.file_mut(&path)?;
+    file.update_thing(cat, id, attrs, groups)
+}
+
+fn load_png_rgba(path: &str) -> Result<(Vec<u8>, u32, u32), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read {}: {}", path, e))?;
+    let img = image::load_from_memory(&bytes).map_err(|e| format!("Not a readable image: {}", e))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((rgba.into_raw(), w, h))
+}
+
+/// Applies a dropped image file to a thing (see `dat::replace_thing_sprites`).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn replace_thing_sprites(
+    spr_state: State<SprManagerState>,
+    dat_state: State<DatManagerState>,
+    spr_path: String,
+    dat_path: String,
+    category: String,
+    id: u32,
+    frame: u32,
+    dir: u32,
+    diry: u32,
+    patz: u32,
+    layer: u32,
+    image_path: String,
+    transparent: bool,
+) -> Result<dat::ReplaceOutcome, String> {
+    let cat =
+        Category::parse(&category).ok_or_else(|| format!("invalid category: {}", category))?;
+    let (rgba, w, h) = load_png_rgba(&image_path)?;
+    let mut dat_manager = dat_state.write().map_err(|e| format!("lock: {e}"))?;
+    let mut spr_manager = spr_state.write().map_err(|e| format!("lock: {e}"))?;
+    let file = dat_manager.file_mut(&dat_path)?;
+    dat::replace_thing_sprites(
+        file,
+        &mut spr_manager,
+        &spr_path,
+        cat,
+        id,
+        frame,
+        dir,
+        diry,
+        patz,
+        layer,
+        &rgba,
+        w,
+        h,
+        transparent,
+    )
+}
+
+/// Replaces one sprite id's pixels from an image file (a single 32×32 tile);
+/// used when the user drops an image onto a specific sprite slot. Allocates a
+/// new sprite when the id is shared, returning the id to store in the slot.
+#[tauri::command]
+fn import_sprite(
+    spr_state: State<SprManagerState>,
+    dat_state: State<DatManagerState>,
+    spr_path: String,
+    dat_path: String,
+    sprite_id: u32,
+    image_path: String,
+    transparent: bool,
+) -> Result<u32, String> {
+    let (rgba, w, h) = load_png_rgba(&image_path)?;
+    let mut spr_manager = spr_state.write().map_err(|e| format!("lock: {e}"))?;
+    let tile = spr_manager.sprite_size(&spr_path)? as u32;
+    if w != tile || h != tile {
+        return Err(format!("image must be exactly {}×{} px for a single sprite", tile, tile));
+    }
+    let compressed = spr::compress_rgba(&rgba, tile as usize, transparent);
+    let usage = {
+        let dat_manager = dat_state.read().map_err(|e| format!("lock: {e}"))?;
+        dat_manager.file(&dat_path)?.sprite_usage()
+    };
+    if sprite_id != 0 && usage.get(&sprite_id).copied().unwrap_or(0) <= 1 {
+        spr_manager.set_sprite(&spr_path, sprite_id, compressed)?;
+        Ok(sprite_id)
+    } else {
+        spr_manager.add_sprite(&spr_path, compressed)
+    }
+}
+
+#[tauri::command]
+fn get_server_items(
+    state: State<OtbManagerState>,
+    path: String,
+    client_id: u16,
+) -> Result<Vec<otb::OtbItemView>, String> {
+    let manager = state.read().map_err(|e| format!("lock: {e}"))?;
+    Ok(manager.file(&path)?.items_for_client(client_id))
+}
+
+#[tauri::command]
+fn update_otb_item(
+    state: State<OtbManagerState>,
+    path: String,
+    index: usize,
+    edit: otb::OtbItemEdit,
+) -> Result<otb::OtbItemView, String> {
+    let mut manager = state.write().map_err(|e| format!("lock: {e}"))?;
+    manager.file_mut(&path)?.update_item(index, edit)
+}
+
+#[tauri::command]
+fn add_otb_item(
+    state: State<OtbManagerState>,
+    path: String,
+    client_id: u16,
+) -> Result<otb::OtbItemView, String> {
+    let mut manager = state.write().map_err(|e| format!("lock: {e}"))?;
+    manager.file_mut(&path)?.add_item(client_id)
+}
+
+#[tauri::command]
+fn get_xml_items(
+    state: State<XmlManagerState>,
+    path: String,
+    server_id: u32,
+) -> Result<Vec<itemsxml::XmlItemView>, String> {
+    let manager = state.read().map_err(|e| format!("lock: {e}"))?;
+    Ok(manager.file(&path)?.items_for_server(server_id))
+}
+
+#[tauri::command]
+fn update_xml_item(
+    state: State<XmlManagerState>,
+    path: String,
+    index: usize,
+    element: itemsxml::XmlElement,
+) -> Result<itemsxml::XmlItemView, String> {
+    let mut manager = state.write().map_err(|e| format!("lock: {e}"))?;
+    manager.file_mut(&path)?.update_item(index, element)
+}
+
+#[tauri::command]
+fn add_xml_item(
+    state: State<XmlManagerState>,
+    path: String,
+    server_id: u32,
+    name: String,
+) -> Result<itemsxml::XmlItemView, String> {
+    let mut manager = state.write().map_err(|e| format!("lock: {e}"))?;
+    manager.file_mut(&path)?.add_item(server_id, &name)
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DirtyState {
+    dat: bool,
+    spr: bool,
+    otb: bool,
+    xml: bool,
+}
+
+#[tauri::command]
+fn get_dirty(
+    spr_state: State<SprManagerState>,
+    dat_state: State<DatManagerState>,
+    otb_state: State<OtbManagerState>,
+    xml_state: State<XmlManagerState>,
+    spr_path: Option<String>,
+    dat_path: Option<String>,
+    otb_path: Option<String>,
+    xml_path: Option<String>,
+) -> Result<DirtyState, String> {
+    let mut d = DirtyState::default();
+    if let Some(p) = spr_path {
+        d.spr = spr_state.read().map_err(|e| format!("lock: {e}"))?.is_dirty(&p);
+    }
+    if let Some(p) = dat_path {
+        d.dat = dat_state.read().map_err(|e| format!("lock: {e}"))?.is_dirty(&p);
+    }
+    if let Some(p) = otb_path {
+        d.otb = otb_state.read().map_err(|e| format!("lock: {e}"))?.is_dirty(&p);
+    }
+    if let Some(p) = xml_path {
+        d.xml = xml_state.read().map_err(|e| format!("lock: {e}"))?.is_dirty(&p);
+    }
+    Ok(d)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveResult {
+    saved: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spr_info: Option<SprInfo>,
+}
+
+/// Writes every open file that has in-memory edits, in place. Files without
+/// changes are left untouched.
+#[tauri::command]
+fn save_changed(
+    spr_state: State<SprManagerState>,
+    dat_state: State<DatManagerState>,
+    otb_state: State<OtbManagerState>,
+    xml_state: State<XmlManagerState>,
+    spr_path: Option<String>,
+    dat_path: Option<String>,
+    otb_path: Option<String>,
+    xml_path: Option<String>,
+) -> Result<SaveResult, String> {
+    let mut saved = Vec::new();
+    let mut spr_info = None;
+    // Write the .spr first: the .dat references sprite ids allocated there.
+    if let Some(p) = spr_path {
+        let mut m = spr_state.write().map_err(|e| format!("lock: {e}"))?;
+        if m.is_dirty(&p) {
+            spr_info = Some(m.save(&p)?);
+            saved.push(p);
+        }
+    }
+    if let Some(p) = dat_path {
+        let mut m = dat_state.write().map_err(|e| format!("lock: {e}"))?;
+        if m.is_dirty(&p) {
+            m.save(&p)?;
+            saved.push(p);
+        }
+    }
+    if let Some(p) = otb_path {
+        let mut m = otb_state.write().map_err(|e| format!("lock: {e}"))?;
+        if m.is_dirty(&p) {
+            m.save(&p)?;
+            saved.push(p);
+        }
+    }
+    if let Some(p) = xml_path {
+        let mut m = xml_state.write().map_err(|e| format!("lock: {e}"))?;
+        if m.is_dirty(&p) {
+            m.save(&p)?;
+            saved.push(p);
+        }
+    }
+    Ok(SaveResult { saved, spr_info })
+}
 
 #[tauri::command]
 fn open_spr(
@@ -499,10 +791,15 @@ struct FilePair {
     dat: Option<String>,
     /// From sibling `.otfi` when present; controls 3- vs 4-channel sprite decompression.
     transparency: Option<bool>,
+    /// Server item table next to the client files (items.otb / lone *.otb), if any.
+    otb: Option<String>,
+    /// Server item definitions next to the client files (items.xml), if any.
+    xml: Option<String>,
 }
 
 /// Given a picked .spr or .dat path, finds the matching sibling file:
 /// same stem first, then any tibia.spr/tibia.dat, then a lone *.spr/*.dat.
+/// Also picks up a sibling items.otb / items.xml for the item editor.
 #[tauri::command]
 fn probe_pair(path: String) -> Result<FilePair, String> {
     let picked = std::path::Path::new(&path);
@@ -520,6 +817,8 @@ fn probe_pair(path: String) -> Result<FilePair, String> {
 
     let mut sprs: Vec<std::path::PathBuf> = Vec::new();
     let mut dats: Vec<std::path::PathBuf> = Vec::new();
+    let mut otbs: Vec<std::path::PathBuf> = Vec::new();
+    let mut xmls: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -530,10 +829,35 @@ fn probe_pair(path: String) -> Result<FilePair, String> {
             {
                 Some(e) if e == "spr" => sprs.push(p),
                 Some(e) if e == "dat" => dats.push(p),
+                Some(e) if e == "otb" => otbs.push(p),
+                Some(e) if e == "xml" => xmls.push(p),
                 _ => {}
             }
         }
     }
+
+    // Server-side item files: prefer the conventional names, else a lone file.
+    let named = |list: &[std::path::PathBuf], name: &str| -> Option<String> {
+        list.iter()
+            .find(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case(name))
+                    .unwrap_or(false)
+            })
+            .or_else(|| if list.len() == 1 { list.first() } else { None })
+            .map(|p| p.to_string_lossy().into_owned())
+    };
+    let otb = named(&otbs, "items.otb");
+    let xml = xmls
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("items.xml"))
+                .unwrap_or(false)
+        })
+        .map(|p| p.to_string_lossy().into_owned());
 
     let find = |list: &[std::path::PathBuf]| -> Option<String> {
         let by_stem = list.iter().find(|p| {
@@ -575,6 +899,8 @@ fn probe_pair(path: String) -> Result<FilePair, String> {
         },
         dat: dat_path,
         transparency,
+        otb,
+        xml,
     })
 }
 
@@ -737,12 +1063,16 @@ fn export_combined_sheet_to_zip(
 pub fn run() {
     let spr_manager: SprManagerState = Arc::new(RwLock::new(SprManager::new()));
     let dat_manager: DatManagerState = Arc::new(RwLock::new(DatManager::new()));
+    let otb_manager: OtbManagerState = Arc::new(RwLock::new(OtbManager::new()));
+    let xml_manager: XmlManagerState = Arc::new(RwLock::new(XmlManager::new()));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .register_asynchronous_uri_scheme_protocol(protocol::SCHEME, protocol::handle)
         .manage(spr_manager)
         .manage(dat_manager)
+        .manage(otb_manager)
+        .manage(xml_manager)
         .invoke_handler(tauri::generate_handler![
             open_spr,
             close_spr,
@@ -758,7 +1088,23 @@ pub fn run() {
             export_sprites,
             export_things_to_zip,
             export_combined_sheet_to_zip,
-            probe_pair
+            probe_pair,
+            open_otb,
+            close_otb,
+            open_items_xml,
+            close_items_xml,
+            get_flag_specs,
+            update_thing,
+            replace_thing_sprites,
+            import_sprite,
+            get_server_items,
+            update_otb_item,
+            add_otb_item,
+            get_xml_items,
+            update_xml_item,
+            add_xml_item,
+            get_dirty,
+            save_changed
         ])
         .run(tauri::generate_context!())
         .expect("error while running SPRx");
