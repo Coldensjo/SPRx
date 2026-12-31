@@ -30,6 +30,15 @@ export async function closeSpr(path: string): Promise<void> {
 
 export type ThingCategory = 'item' | 'outfit' | 'effect' | 'missile';
 
+/** Parser/writer layout the auto-detection settled on for an open .dat. */
+export interface DatConfig {
+	version: number;
+	extended: boolean;
+	frameDurations: boolean;
+	frameGroups: boolean;
+	vliAttrs: boolean;
+}
+
 export interface DatInfo {
 	signature: number;
 	version: number;
@@ -38,6 +47,7 @@ export interface DatInfo {
 	outfitCount: number;
 	effectCount: number;
 	missileCount: number;
+	config: DatConfig;
 }
 
 export interface OpenDat extends DatInfo {
@@ -66,11 +76,70 @@ export interface ThingProp {
 	value?: string;
 }
 
+// ---------- Lossless editing model (mirrors dat.rs) ----------
+
+export type AttrKind = 'none' | 'u16' | 'u16x2' | 'market' | 'bones' | 'str' | 'raw';
+
+export interface MarketValue {
+	category: number;
+	tradeAs: number;
+	showAs: number;
+	name: string;
+	profession: number;
+	level: number;
+}
+
+/** One .dat attribute in file order; `raw` is the original payload, reused on save while the typed value is unchanged. */
+export interface ThingAttr {
+	id: number;
+	name: string;
+	kind: AttrKind;
+	num?: number;
+	pair?: [number, number];
+	text?: string;
+	market?: MarketValue;
+	bones?: [number, number][];
+	raw?: number[];
+}
+
+export interface Animation {
+	/** 0 = asynchronous, 1 = synchronous. */
+	mode: number;
+	/** 0 = infinite, >0 = loop count, <0 = ping-pong. */
+	loopCount: number;
+	/** -1 = random start frame. */
+	startFrame: number;
+	/** [min, max] milliseconds per frame. */
+	durations: [number, number][];
+}
+
+export interface FrameGroup {
+	groupType: number;
+	width: number;
+	height: number;
+	exactSize: number;
+	layers: number;
+	patternX: number;
+	patternY: number;
+	patternZ: number;
+	frames: number;
+	animation?: Animation;
+	spriteIndex: number[];
+}
+
+export interface FlagSpec {
+	id: number;
+	name: string;
+	kind: AttrKind;
+}
+
 export interface ThingDetail extends ThingSummary {
 	exactSize: number;
 	spriteIndex: number[];
 	props: ThingProp[];
 	isOutfit: boolean;
+	attrs: ThingAttr[];
+	groups: FrameGroup[];
 }
 
 export interface FilePair {
@@ -78,6 +147,200 @@ export interface FilePair {
 	dat: string | null;
 	/** From sibling `.otfi`; when true, sprites use RGBA decompression. */
 	transparency?: boolean | null;
+	otb?: string | null;
+	xml?: string | null;
+}
+
+export interface OtbInfo {
+	path: string;
+	itemCount: number;
+	majorVersion: number;
+	minorVersion: number;
+	buildNumber: number;
+}
+
+export interface XmlInfo {
+	path: string;
+	itemCount: number;
+}
+
+export type OtbAttrKind = 'u8' | 'u16' | 'str' | 'light' | 'bytes';
+
+export interface OtbAttr {
+	attr: number;
+	kind: OtbAttrKind;
+	num?: number;
+	text?: string;
+	pair?: [number, number];
+	raw: number[];
+}
+
+export interface OtbItem {
+	index: number;
+	serverId: number;
+	clientId: number;
+	group: number;
+	flags: number;
+	attrs: OtbAttr[];
+}
+
+export type XmlChild =
+	| ({ kind: 'element' } & XmlElement)
+	| { kind: 'comment'; text: string }
+	| { kind: 'text'; text: string };
+
+export interface XmlElement {
+	name: string;
+	/** Attributes in document order as [key, value]. */
+	attrs: [string, string][];
+	children: XmlChild[];
+}
+
+export interface XmlItem {
+	index: number;
+	id?: number;
+	fromId?: number;
+	toId?: number;
+	element: XmlElement;
+}
+
+export interface DirtyState {
+	dat: boolean;
+	spr: boolean;
+	otb: boolean;
+	xml: boolean;
+}
+
+export interface ReplaceOutcome {
+	thing: ThingDetail;
+	resized: boolean;
+	wholeSheet: boolean;
+	replacedInPlace: number;
+	allocated: number;
+	spriteCount: number;
+}
+
+export async function openOtb(path: string): Promise<OtbInfo> {
+	return invoke<OtbInfo>('open_otb', { path });
+}
+
+export async function closeOtb(path: string): Promise<void> {
+	await invoke('close_otb', { path });
+}
+
+export async function openItemsXml(path: string): Promise<XmlInfo> {
+	return invoke<XmlInfo>('open_items_xml', { path });
+}
+
+export async function closeItemsXml(path: string): Promise<void> {
+	await invoke('close_items_xml', { path });
+}
+
+export async function getFlagSpecs(path: string): Promise<FlagSpec[]> {
+	return invoke<FlagSpec[]>('get_flag_specs', { path });
+}
+
+export async function updateThing(
+	path: string,
+	category: ThingCategory,
+	id: number,
+	attrs: ThingAttr[],
+	groups: FrameGroup[]
+): Promise<ThingDetail> {
+	return invoke<ThingDetail>('update_thing', { path, category, id, attrs, groups });
+}
+
+/** Applies an image file to a thing's cell (or whole sheet / resized footprint, by image size). */
+export async function replaceThingSprites(
+	sprPath: string,
+	datPath: string,
+	category: ThingCategory,
+	id: number,
+	cell: { frame: number; dir: number; diry: number; patz: number; layer: number },
+	imagePath: string,
+	transparent: boolean
+): Promise<ReplaceOutcome> {
+	return invoke<ReplaceOutcome>('replace_thing_sprites', {
+		sprPath,
+		datPath,
+		category,
+		id,
+		...cell,
+		imagePath,
+		transparent
+	});
+}
+
+/** Imports a single 32×32 image as sprite `spriteId` (or a fresh id when shared); returns the id to store. */
+export async function importSprite(
+	sprPath: string,
+	datPath: string,
+	spriteId: number,
+	imagePath: string,
+	transparent: boolean
+): Promise<number> {
+	return invoke<number>('import_sprite', { sprPath, datPath, spriteId, imagePath, transparent });
+}
+
+export async function getServerItems(path: string, clientId: number): Promise<OtbItem[]> {
+	return invoke<OtbItem[]>('get_server_items', { path, clientId });
+}
+
+export async function updateOtbItem(
+	path: string,
+	index: number,
+	edit: { group: number; flags: number; attrs: OtbAttr[] }
+): Promise<OtbItem> {
+	return invoke<OtbItem>('update_otb_item', { path, index, edit });
+}
+
+export async function addOtbItem(path: string, clientId: number): Promise<OtbItem> {
+	return invoke<OtbItem>('add_otb_item', { path, clientId });
+}
+
+export async function getXmlItems(path: string, serverId: number): Promise<XmlItem[]> {
+	return invoke<XmlItem[]>('get_xml_items', { path, serverId });
+}
+
+export async function updateXmlItem(path: string, index: number, element: XmlElement): Promise<XmlItem> {
+	return invoke<XmlItem>('update_xml_item', { path, index, element });
+}
+
+export async function addXmlItem(path: string, serverId: number, name: string): Promise<XmlItem> {
+	return invoke<XmlItem>('add_xml_item', { path, serverId, name });
+}
+
+export interface AssetPaths {
+	sprPath?: string;
+	datPath?: string;
+	otbPath?: string;
+	xmlPath?: string;
+}
+
+export async function getDirty(paths: AssetPaths): Promise<DirtyState> {
+	return invoke<DirtyState>('get_dirty', { ...paths });
+}
+
+export interface SaveResult {
+	saved: string[];
+	sprInfo?: SprInfo;
+}
+
+/** Writes every open asset that has in-memory edits; untouched files are not rewritten. */
+export async function saveChanged(paths: AssetPaths): Promise<SaveResult> {
+	return invoke<SaveResult>('save_changed', { ...paths });
+}
+
+/** PNG url of one raw sprite (a 1-column atlas). */
+export function spriteUrl(spr: OpenFile, id: number, transparent: boolean): string {
+	const q = new URLSearchParams({
+		path: spr.path,
+		ids: String(id),
+		cols: '1',
+		transparent: transparent ? '1' : '0',
+		v: String(spr.version)
+	});
+	return `${protocolBase}/atlas.png?${q.toString()}`;
 }
 
 export async function probePair(path: string): Promise<FilePair> {

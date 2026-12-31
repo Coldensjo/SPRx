@@ -1,7 +1,22 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { join } from '@tauri-apps/api/path';
-import { Copy, FileImage, Film, Filter, Grid3X3, Loader2, Pause, Play, Search, X, ZoomIn, ZoomOut, Archive } from 'lucide-react';
+import {
+	Copy,
+	FileImage,
+	Film,
+	Filter,
+	Grid3X3,
+	Loader2,
+	Pause,
+	Pencil,
+	Play,
+	Search,
+	X,
+	ZoomIn,
+	ZoomOut,
+	Archive
+} from 'lucide-react';
 import {
 	CombinedSheetLayout,
 	exportThing,
@@ -11,18 +26,66 @@ import {
 	exportCombinedSheetToZip,
 	exportThingGif,
 	exportThingsGif,
+	FlagSpec,
+	getFlagSpecs,
 	getThing,
 	getThings,
+	importSprite,
 	OpenDat,
 	OpenFile,
+	OtbInfo,
+	replaceThingSprites,
 	ThingCategory,
 	ThingDetail,
 	ThingSummary,
 	thingsRowUrl,
-	thingUrl
+	thingUrl,
+	updateThing,
+	XmlInfo
 } from './spr';
-import type { Toast } from './App';
+import type { ImageDropHandlers, Toast } from './App';
+import ThingEditor, { EditCell, mergedFrameToGroup } from './ThingEditor';
 import { loadShowIds, loadZoomIdx, saveShowIds, saveZoomIdx, type ExportSettings } from './settings';
+
+/** Summary-list fields refreshed from a full thing after an edit. */
+function summaryOf(t: ThingDetail): ThingSummary {
+	return {
+		id: t.id,
+		width: t.width,
+		height: t.height,
+		layers: t.layers,
+		patternX: t.patternX,
+		patternY: t.patternY,
+		patternZ: t.patternZ,
+		frames: t.frames,
+		animateAlways: t.props.some(p => p.name === 'animateAlways'),
+		propNames: t.props.map(p => p.name),
+		name: t.name
+	};
+}
+
+/** What an image drag is currently hovering: a grid cell, the details preview, or one sprite slot. */
+type DropTarget = { kind: 'cell'; id: number } | { kind: 'preview' } | { kind: 'slot'; slot: number };
+
+function sameTarget(a: DropTarget | null, b: DropTarget | null): boolean {
+	if (a === b) return true;
+	if (!a || !b || a.kind !== b.kind) return false;
+	if (a.kind === 'cell' && b.kind === 'cell') return a.id === b.id;
+	if (a.kind === 'slot' && b.kind === 'slot') return a.slot === b.slot;
+	return true;
+}
+
+/** Resolves the drop target under a viewport point from the DOM. */
+function targetAt(x: number, y: number): DropTarget | null {
+	const el = document.elementFromPoint(x, y) as HTMLElement | null;
+	if (!el) return null;
+	const slot = el.closest<HTMLElement>('[data-slot]');
+	if (slot) return { kind: 'slot', slot: Number(slot.dataset.slot) };
+	if (el.closest('.ss-details')) return { kind: 'preview' };
+	const cell = el.closest<HTMLElement>('[data-thing-id]');
+	if (cell) return { kind: 'cell', id: Number(cell.dataset.thingId) };
+	return null;
+}
 
 const ZOOM_LEVELS = [32, 48, 64, 96, 128];
 const GRID_PAD = 8;
@@ -80,6 +143,12 @@ interface Props {
 	onTransparentChange: (transparent: boolean) => void;
 	exportSettings: ExportSettings;
 	showToast: (kind: Toast['kind'], msg: string) => void;
+	otb: OtbInfo | null;
+	xml: XmlInfo | null;
+	/** After any in-memory edit: busts image caches and refreshes dirty state. */
+	onEdited: (spriteCount?: number) => void;
+	/** Registration point for OS image-file drops (owned by App). */
+	imageDropRef: MutableRefObject<ImageDropHandlers | null>;
 }
 
 interface MenuState {
@@ -122,6 +191,8 @@ interface RowProps {
 	selectedIds: Set<number>;
 	/** Whether to render the id label under each cell. */
 	showIds: boolean;
+	/** Thing in this row currently under an image drag, if any. */
+	dropTargetId: number | null;
 	onCellMouseDown: (e: React.MouseEvent, id: number) => void;
 	onContextMenu: (e: React.MouseEvent, id: number) => void;
 }
@@ -366,6 +437,7 @@ const ThingRow = memo(function ThingRow({
 	selectedId,
 	selectedIds,
 	showIds,
+	dropTargetId,
 	onCellMouseDown,
 	onContextMenu
 }: RowProps) {
@@ -393,9 +465,10 @@ const ThingRow = memo(function ThingRow({
 					key={cell.key}
 					className={`ss-cell${selectedIds.has(cell.thing.id) ? ' ss-cell-selected' : ''}${
 						selectedId === cell.thing.id ? ' ss-cell-primary' : ''
-					}`}
+					}${dropTargetId === cell.thing.id ? ' ss-cell-drop' : ''}`}
 					style={{ width: cellW, height: cellH }}
 					title={cell.title}
+					data-thing-id={cell.thing.id}
 					onMouseDown={e => onCellMouseDown(e, cell.thing.id)}
 					onContextMenu={e => onContextMenu(e, cell.thing.id)}
 				>
@@ -480,7 +553,11 @@ export default function ThingsView({
 	transparent,
 	onTransparentChange,
 	exportSettings,
-	showToast
+	showToast,
+	otb,
+	xml,
+	onEdited,
+	imageDropRef
 }: Props) {
 	const [things, setThings] = useState<ThingSummary[] | null>(null);
 	const [loadError, setLoadError] = useState<string | null>(null);
@@ -514,6 +591,44 @@ export default function ThingsView({
 	// item shown in the details pane.
 	const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
 	const [anchorId, setAnchorId] = useState<number | null>(null);
+
+	// ---- Editor ----
+	// `editing` swaps the read-only details for the editor and widens the pane.
+	// The edit cell (frame/dir plus pattern Y/Z and layer) selects which sprites
+	// the slot grid shows and which cell an image drop replaces.
+	const [editing, setEditing] = useState(false);
+	const [patY, setPatY] = useState(0);
+	const [patZ, setPatZ] = useState(0);
+	const [layer, setLayer] = useState(0);
+	const [flagSpecs, setFlagSpecs] = useState<FlagSpec[]>([]);
+	const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
+
+	useEffect(() => {
+		let cancelled = false;
+		getFlagSpecs(dat.path)
+			.then(specs => {
+				if (!cancelled) setFlagSpecs(specs);
+			})
+			.catch(e => showToast('error', String(e)));
+		return () => {
+			cancelled = true;
+		};
+	}, [dat.path, showToast]);
+
+	// Editing works frame by frame, so pause the preview loop while the editor is open.
+	useEffect(() => {
+		if (editing) setPlaying(false);
+	}, [editing]);
+
+	/** Applies a refreshed thing from the backend to the detail pane and the grid summary. */
+	const applyThing = useCallback(
+		(thing: ThingDetail, spriteCount?: number) => {
+			setDetail(thing);
+			setThings(list => (list ? list.map(t => (t.id === thing.id ? summaryOf(thing) : t)) : list));
+			onEdited(spriteCount);
+		},
+		[onEdited]
+	);
 
 	useEffect(() => {
 		setAnimateEnabled(defaultAnimateEnabled(category));
@@ -1219,6 +1334,109 @@ export default function ThingsView({
 		[things, selectedIds]
 	);
 
+	// ---- Image drops (sprite replacement) ----
+	// Latest values the drop handlers need, without re-registering on every render.
+	const dropStateRef = useRef({ detail, frame, dir, patY, patZ, layer, editing, transparent, things });
+	dropStateRef.current = { detail, frame, dir, patY, patZ, layer, editing, transparent, things };
+	const dropTargetRef = useRef<DropTarget | null>(null);
+
+	useEffect(() => {
+		const handlers: ImageDropHandlers = {
+			hover: (x, y) => {
+				const next = targetAt(x, y);
+				if (!sameTarget(dropTargetRef.current, next)) {
+					dropTargetRef.current = next;
+					setDropTarget(next);
+				}
+			},
+			leave: () => {
+				dropTargetRef.current = null;
+				setDropTarget(null);
+			},
+			drop: async (paths, x, y) => {
+				const target = targetAt(x, y);
+				dropTargetRef.current = null;
+				setDropTarget(null);
+				if (!target) return false;
+				const s = dropStateRef.current;
+				try {
+					if (target.kind === 'slot') {
+						// One 32×32 image into one sprite slot of the edit cell.
+						if (!s.detail) return false;
+						const [gi] = mergedFrameToGroup(s.detail, s.frame);
+						const group = s.detail.groups[gi];
+						const oldId = group.spriteIndex[target.slot] ?? 0;
+						const newId = await importSprite(spr.path, dat.path, oldId, paths[0], s.transparent);
+						const groups = s.detail.groups.map((g, i) =>
+							i === gi ? { ...g, spriteIndex: g.spriteIndex.map((v, j) => (j === target.slot ? newId : v)) } : g
+						);
+						const updated = await updateThing(dat.path, category, s.detail.id, s.detail.attrs, groups);
+						applyThing(updated, newId > spr.spriteCount ? newId : undefined);
+						showToast('ok', newId === oldId ? `Replaced sprite ${oldId}` : `Slot now uses new sprite ${newId}`);
+						return true;
+					}
+					// Which thing and cell: the details pane targets the selected thing at
+					// the edit cell; a grid cell targets that thing's default preview cell.
+					let id: number;
+					let cell: EditCell;
+					if (target.kind === 'preview') {
+						if (!s.detail) return false;
+						id = s.detail.id;
+						cell = s.editing
+							? { frame: s.frame, dir: s.dir, diry: s.patY, patz: s.patZ, layer: s.layer }
+							: { frame: s.frame, dir: s.detail.isOutfit && s.detail.patternX >= 3 ? s.dir : 0, diry: 0, patz: 0, layer: 0 };
+					} else {
+						id = target.id;
+						const t = s.things?.find(x => x.id === id);
+						cell = { frame: 0, dir: category === 'outfit' && (t?.patternX ?? 0) >= 3 ? 2 : 0, diry: 0, patz: 0, layer: 0 };
+					}
+					// Several images fill consecutive frames starting at the target frame.
+					let last: Awaited<ReturnType<typeof replaceThingSprites>> | null = null;
+					let applied = 0;
+					for (let i = 0; i < paths.length; i++) {
+						const frames = last?.thing.frames ?? s.things?.find(x => x.id === id)?.frames ?? 1;
+						const frame = cell.frame + i;
+						if (frame >= frames) break;
+						last = await replaceThingSprites(spr.path, dat.path, category, id, { ...cell, frame }, paths[i], s.transparent);
+						applied++;
+					}
+					if (!last) return false;
+					if (s.detail?.id === id) applyThing(last.thing, last.spriteCount);
+					else {
+						setThings(list => (list ? list.map(t => (t.id === id ? summaryOf(last!.thing) : t)) : list));
+						onEdited(last.spriteCount);
+						onSelect(id);
+					}
+					const parts = [
+						last.wholeSheet ? 'whole sheet' : applied > 1 ? `${applied} frames` : 'cell',
+						last.resized ? `resized to ${last.thing.width}×${last.thing.height}` : null,
+						last.replacedInPlace ? `${last.replacedInPlace} in place` : null,
+						last.allocated ? `${last.allocated} new sprite${last.allocated > 1 ? 's' : ''}` : null
+					].filter(Boolean);
+					showToast('ok', `${CATEGORY_LABEL[category]} ${id}: replaced ${parts.join(', ')}`);
+					if (applied < paths.length) showToast('error', `${paths.length - applied} image(s) skipped: not enough frames`);
+					return true;
+				} catch (e) {
+					showToast('error', String(e));
+					return true;
+				}
+			}
+		};
+		imageDropRef.current = handlers;
+		return () => {
+			if (imageDropRef.current === handlers) imageDropRef.current = null;
+		};
+	}, [imageDropRef, spr.path, spr.spriteCount, dat.path, category, applyThing, onEdited, onSelect, showToast]);
+
+	const editCell: EditCell = { frame, dir, diry: patY, patz: patZ, layer };
+	const setEditCell = useCallback((c: EditCell) => {
+		setFrame(c.frame);
+		setDir(c.dir);
+		setPatY(c.diry);
+		setPatZ(c.patz);
+		setLayer(c.layer);
+	}, []);
+
 	if (loadError) {
 		return (
 			<div className="ss-loading">
@@ -1243,9 +1461,11 @@ export default function ThingsView({
 	const isPlaying = hasFrames && thingAnimates(detail!.frames, animateEnabled) && playing;
 	const showDirs = detail !== null && detail.isOutfit && detail.patternX >= 2;
 	// Outfits show one facing at a time via the direction buttons above; every
-	// other category with more than one pattern combo gets the full grid.
+	// other category with more than one pattern combo gets the full grid. The
+	// editor always shows the single cell it is editing.
 	const showPatternGrid =
-		detail !== null && !detail.isOutfit && detail.patternX * detail.patternY * detail.patternZ > 1;
+		detail !== null && !editing && !detail.isOutfit && detail.patternX * detail.patternY * detail.patternZ > 1;
+	const previewDropHot = dropTarget?.kind === 'preview';
 	const patternTileW = detail ? detail.width * 32 : 0;
 	const patternTileH = detail ? detail.height * 32 : 0;
 	const patternScale = showPatternGrid
@@ -1433,6 +1653,9 @@ export default function ThingsView({
 								addons={outfitAddons}
 								selectedId={selectedId}
 								selectedIds={selectedIds}
+								dropTargetId={
+									dropTarget?.kind === 'cell' && rowCells.some(c => c.thing.id === dropTarget.id) ? dropTarget.id : null
+								}
 								onCellMouseDown={handleCellMouseDown}
 								onContextMenu={handleContextMenu}
 							/>
@@ -1451,24 +1674,34 @@ export default function ThingsView({
 					</div>
 				</div>
 
-				<div className="ss-details">
+				<div className={`ss-details${editing ? ' ss-details-editing' : ''}${previewDropHot ? ' ss-details-drop' : ''}`}>
 					<div className="ss-details-header">
 						<span>{detail ? `${CATEGORY_LABEL[category]} ${detail.id}` : CATEGORY_LABEL[category]}</span>
-						{hasFrames && (
+						<span className="ss-details-header-actions">
+							{hasFrames && (
+								<button
+									className="ss-search-clear"
+									onClick={() => setPlaying(p => !p)}
+									disabled={!animateEnabled}
+									aria-label={playing ? 'Pause animation' : 'Play animation'}
+								>
+									{playing ? <Pause size={14} /> : <Play size={14} />}
+								</button>
+							)}
 							<button
-								className="ss-search-clear"
-								onClick={() => setPlaying(p => !p)}
-								disabled={!animateEnabled}
-								aria-label={playing ? 'Pause animation' : 'Play animation'}
+								className={`ss-search-clear${editing ? ' ss-edit-toggle-active' : ''}`}
+								onClick={() => setEditing(e => !e)}
+								title={editing ? 'Close the editor' : 'Edit this thing (sprites, geometry, flags, server data)'}
+								aria-label="Toggle editor"
 							>
-								{playing ? <Pause size={14} /> : <Play size={14} />}
+								<Pencil size={14} />
 							</button>
-						)}
+						</span>
 					</div>
 					{detail ? (
 						<>
 							<div className="ss-details-top">
-								<div className="ss-details-preview">
+								<div className="ss-details-preview" title={editing ? 'Drop a PNG here to replace the sprites of this cell' : undefined}>
 									{showPatternGrid ? (
 										<PatternPreviewGrid
 											spr={spr}
@@ -1493,10 +1726,10 @@ export default function ThingsView({
 													detail.id,
 													transparent,
 													f,
-													showDirs ? dir : undefined,
-													undefined,
-													undefined,
-													outfitAddons
+													editing ? dir : showDirs ? dir : undefined,
+													editing ? patY : undefined,
+													editing ? patZ : undefined,
+													editing ? 0 : outfitAddons
 												)}
 												style={{
 													imageRendering: 'pixelated',
@@ -1615,12 +1848,30 @@ export default function ThingsView({
 								</div>
 							</div>
 							<div className="ss-details-scroll">
+								{editing && (
+									<ThingEditor
+										spr={spr}
+										dat={dat}
+										category={category}
+										detail={detail}
+										transparent={transparent}
+										flagSpecs={flagSpecs}
+										cell={editCell}
+										onCellChange={setEditCell}
+										onThingChanged={t => applyThing(t)}
+										onServerEdited={() => onEdited()}
+										otb={otb}
+										xml={xml}
+										dropSlot={dropTarget?.kind === 'slot' ? dropTarget.slot : null}
+										showToast={showToast}
+									/>
+								)}
 								{isPlaying && (
 									<div className="ss-details-anim">
 										frame {frame + 1}/{detail.frames}
 									</div>
 								)}
-								{showDirs && (
+								{showDirs && !editing && (
 									<div className="ss-details-dirs">
 										{DIRECTIONS.slice(0, Math.min(4, detail.patternX)).map((label, i) => (
 											<button
@@ -1633,7 +1884,7 @@ export default function ThingsView({
 										))}
 									</div>
 								)}
-								{detail.isOutfit && detail.patternY > 1 && (
+								{detail.isOutfit && detail.patternY > 1 && !editing && (
 									<div className="ss-details-dirs">
 										{Array.from({ length: Math.min(2, detail.patternY - 1) }, (_, i) => {
 											const bit = 1 << i;
@@ -1650,7 +1901,9 @@ export default function ThingsView({
 										})}
 									</div>
 								)}
-								{detail.name && <div className="ss-details-name">“{detail.name}”</div>}
+								{detail.name && !editing && <div className="ss-details-name">“{detail.name}”</div>}
+								{!editing && (
+								<>
 								<dl className="ss-details-stats">
 									<dt>Size</dt>
 									<dd>
@@ -1685,6 +1938,8 @@ export default function ThingsView({
 									{detail.spriteIndex.slice(0, 120).join(', ')}
 									{detail.spriteIndex.length > 120 && ` … +${detail.spriteIndex.length - 120} more`}
 								</div>
+								</>
+								)}
 							</div>
 						</>
 					) : (
