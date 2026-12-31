@@ -10,7 +10,7 @@ Opens a `Tibia.dat` + `Tibia.spr` pair (pick either file — the sibling is foun
 |-------|------|
 | Desktop shell | Tauri 2 |
 | Frontend | React 18, TypeScript, Vite |
-| Backend | Rust (`src-tauri/`) |
+| Backend | Rust (`src-tauri/`), `image`, `quick-xml` (items.xml), `zip`, `rayon` |
 | Package manager | Bun (`packageManager: bun@1.3.14`) |
 | Icons | lucide-react |
 
@@ -45,7 +45,11 @@ bun run tauri:build            # NSIS installer only
 ```sh
 cargo run --example probe -- <file.spr> [out.png] [start_id]
 cargo run --example probe_dat -- <file.dat> <file.spr> [out_dir]
+cargo run --release --example roundtrip -- <file.dat> [file.spr] [items.otb] [items.xml]   # writers must be byte-identical
+cargo run --release --example edit_test -- <asset_dir> <scratch_dir>                       # edit + save + re-open checks
 ```
+
+`roundtrip` is the writer safety net: parse → write with no edits must reproduce every input byte. Run it (and `edit_test`) after touching any reader/writer.
 
 ## Architecture
 
@@ -59,8 +63,10 @@ cargo run --example probe_dat -- <file.dat> <file.spr> [out_dir]
 ┌────────────────────▼────────────────────────────────────┐
 │  Rust backend (src-tauri/src/)                          │
 │  lib.rs    — #[tauri::command] handlers                 │
-│  spr.rs    — .spr file reader, sprite decompression     │
-│  dat.rs    — .dat parser, thing composition, PNG/GIF    │
+│  spr.rs    — .spr reader/writer, RLE (de)compression    │
+│  dat.rs    — .dat parser/writer, editing, composition   │
+│  otb.rs    — items.otb lossless reader/writer           │
+│  itemsxml.rs — items.xml span-based lossless editor     │
 │  protocol.rs — spr:// image serving (atlas, thing, …)   │
 └─────────────────────────────────────────────────────────┘
 ```
@@ -100,6 +106,14 @@ Query params always include `path` (spr file). Thing routes also need `dat`, `ca
 | `export_things_sheet` | Combined spritesheet PNG |
 | `export_sprites` | Raw sprite atlas export |
 | `export_things_to_zip` / `export_combined_sheet_to_zip` | Zip exports |
+| `open_otb` / `close_otb`, `open_items_xml` / `close_items_xml` | Load/unload server item files |
+| `get_flag_specs` | Attribute catalog for the open .dat's client version |
+| `update_thing` | Replace a thing's `attrs` + `groups` (validated against the file layout) |
+| `replace_thing_sprites` | Apply an image file to a thing cell / whole sheet / resized footprint |
+| `import_sprite` | Import one 32×32 image into a single sprite slot |
+| `get_server_items` / `update_otb_item` / `add_otb_item` | items.otb entries for a client id |
+| `get_xml_items` / `update_xml_item` / `add_xml_item` | items.xml entries for a server id |
+| `get_dirty` / `save_changed` | Unsaved-edit flags; write only the files that changed |
 
 Serde structs use `camelCase` on the wire. Errors are `Result<_, String>`.
 
@@ -112,6 +126,7 @@ src/
   Viewer.tsx           Raw sprite grid (virtualized rows, search, export)
   ThingsView.tsx       Item/outfit/effect/missile browser + detail panel
   ExportSettingsDialog.tsx
+  ThingEditor.tsx      Item/thing editor (geometry, sprites, flags, otb, xml)
   spr.ts               All Tauri invoke + URL helpers + parseSearch
   settings.ts          Export presets (localStorage)
   main.tsx / index.css React entry / all styles (ss- prefixed classes)
@@ -119,13 +134,17 @@ src/
 src-tauri/src/
   lib.rs               Tauri entry, command handlers, app state
   spr.rs               SPR reader (auto-detects u16 vs u32 sprite count)
-  dat.rs               DAT parser (auto-detects client version), composition
+  dat.rs               DAT parser/writer (auto-detects client version), editing, composition
+  otb.rs               items.otb lossless node-tree reader/writer + typed item views
+  itemsxml.rs          items.xml byte-span editor (quick-xml for positions)
   protocol.rs          Async URI scheme handler
   main.rs              Thin binary wrapper
 
 src-tauri/examples/
   probe.rs             Debug single sprite extraction
   probe_dat.rs         Debug thing rendering to files
+  roundtrip.rs         Byte-identity check for all four writers
+  edit_test.rs         Edit/save/re-open checks on a scratch copy
 
 scripts/
   prepare-portable.mjs Post-build step producing sprx-portable.exe
@@ -144,6 +163,15 @@ scripts/
 ### Thing categories
 
 `item` | `outfit` | `effect` | `missile` — match `dat::Category` and frontend `ThingCategory`.
+
+### Editing model (lossless)
+
+- `Thing.attrs` (`ThingAttr`) and `Thing.groups` (`FrameGroup`) are the source of truth for the writer; `width`/`frames`/`sprite_index`/`props` are a derived render view (`merge_groups`, `derive_props`). Never write from the derived fields.
+- Every attribute keeps its original payload in `raw`; on write it is reused verbatim while the typed value still decodes to the same thing, so non-canonical bytes survive. Unknown/ignored flags are kept as `kind: none`/`raw` entries. Order is file order — the UI inserts new flags by ascending id but never reorders existing ones.
+- `DatFile.config` (`DatConfig`) records the detected layout (extended ids, frame durations, frame groups, varint attrs); `validate_thing` rejects edits the layout cannot express (e.g. a wrong payload kind for a flag id, patternZ on ≤7.50).
+- `.spr` edits live in an overlay (`SprFileReader.overlay`); `write_bytes` keeps untouched blobs in original order (shared addresses stay shared), drops only replaced data, appends new sprites. A sprite is replaced in place only when exactly one slot references it; otherwise a fresh id is allocated.
+- `items.otb` is a raw node tree; item attributes are `(id, bytes)` in order with typed views for known ids. `items.xml` is edited by byte span: only the re-serialized `<item>` element changes, everything else is untouched.
+- Saving writes atomically (temp file + rename) and only for files whose manager reports `dirty`.
 
 ### Composition modes
 
@@ -167,6 +195,12 @@ scripts/
 - `localStorage` keys: `sprx.recent`, `sprx.exportSettings`.
 - CSS classes use `ss-` prefix (see `index.css`). No CSS-in-JS, no Tailwind.
 - Toast via `showToast` callback prop; auto-dismiss after 3.5s.
+
+### Item editor (frontend)
+
+- `ThingEditor.tsx` renders inside the details pane when the pencil toggle is on (`ss-details-editing` widens it): geometry, animation, sprite slots, flags, items.otb, items.xml sections. Inputs commit on blur/Enter (`NumField`/`TextField`) and call the backend immediately; the refreshed thing flows back through `applyThing` in `ThingsView`.
+- OS image drops arrive via `App.tsx` (`onDragDropEvent`) and are routed through `imageDropRef` (`ImageDropHandlers`) to `ThingsView`, which resolves the target with `elementFromPoint`: a `[data-slot]` tile → `import_sprite`; the details pane → the edit cell of the selected thing; a `[data-thing-id]` grid cell → that thing's preview cell. Image size decides cell vs. whole sheet vs. resize.
+- After any edit call `onEdited(spriteCount?)`: it bumps `spr.version` / `dat.cacheKey` (protocol image caches) and refreshes the dirty flags shown on the sidebar Save button (Ctrl+S).
 
 ### Adding a feature
 
