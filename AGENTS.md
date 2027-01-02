@@ -1,233 +1,66 @@
 # SPRx — Agent Guide
 
-A minimal, fast viewer and extractor for Tibia client files. **Open → Search/Find → Export.**
+A small, fast viewer, extractor and item editor for Tibia client files. Tauri 2, React 18 + TypeScript + Vite, Rust
+(`src-tauri/`), Bun. How to run and build it is in [README.md](README.md).
 
-Opens a `Tibia.dat` + `Tibia.spr` pair (pick either file — the sibling is found automatically).
+## Checks
 
-## Stack
-
-| Layer | Tech |
-|-------|------|
-| Desktop shell | Tauri 2 |
-| Frontend | React 18, TypeScript, Vite |
-| Backend | Rust (`src-tauri/`), `image`, `quick-xml` (items.xml), `zip`, `rayon` |
-| Package manager | Bun (`packageManager: bun@1.3.14`) |
-| Icons | lucide-react |
-
-No test suite (`tests/` is an empty placeholder), no linter config beyond TypeScript strict mode.
-
-**Verifying changes**
-
-- Frontend: `bun run build` (runs `tsc` then Vite) or `bun run tauri:dev`.
-- Backend compile: `cargo check` in `src-tauri/`.
-- Backend behavior: `probe_dat` (below) is the fastest end-to-end check — it exercises dat parsing, spr reading, and thing composition, and its PNG output is byte-comparable across builds for A/B diffing.
-
-## Commands
+- Frontend: `bun run build`. Backend: `cargo check` in `src-tauri/`.
+- There are no unit tests. The probes do that work, run from `src-tauri/`:
 
 ```sh
-bun install
-bun run tauri:dev          # dev app (Vite on :8090 + Tauri window)
-
-bun run tauri:build:portable   # portable .exe only
-bun run tauri:build:all        # NSIS installer + portable .exe
-bun run tauri:build            # NSIS installer only
-```
-
-**Outputs**
-
-- Portable: `src-tauri/target/release/sprx-portable.exe` (renamed/copied by `scripts/prepare-portable.mjs`)
-- Installer: `src-tauri/target/release/bundle/nsis/`
-
-**Version bumps** touch three files: `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`.
-
-**CLI probes** (run from `src-tauri/`):
-
-```sh
+cargo run --example probe_dat -- <file.dat> <file.spr> [out_dir]          # renders things to PNG; compare before and after
 cargo run --example probe -- <file.spr> [out.png] [start_id]
-cargo run --example probe_dat -- <file.dat> <file.spr> [out_dir]
-cargo run --release --example roundtrip -- <file.dat> [file.spr] [items.otb] [items.xml]   # writers must be byte-identical
-cargo run --release --example edit_test -- <asset_dir> <scratch_dir>                       # edit + save + re-open checks
+cargo run --release --example roundtrip -- <file.dat> [file.spr] [items.otb] [items.xml]
+cargo run --release --example edit_test -- <asset_dir> <scratch_dir>
 ```
 
-`roundtrip` is the writer safety net: parse → write with no edits must reproduce every input byte. Run it (and `edit_test`) after touching any reader/writer.
+**Run `roundtrip` and `edit_test` after every change to a reader or writer.** Writing without edits must give back every
+byte.
 
-## Architecture
+The version number stands in three files: `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`.
 
-```
-┌─────────────────────────────────────────────────────────┐
-│  React UI (src/)                                        │
-│  App.tsx → Landing | Viewer (sprites) | ThingsView      │
-│  spr.ts — invoke wrappers + protocol URL builders       │
-└────────────────────┬────────────────────────────────────┘
-                     │ Tauri invoke + custom URI scheme
-┌────────────────────▼────────────────────────────────────┐
-│  Rust backend (src-tauri/src/)                          │
-│  lib.rs    — #[tauri::command] handlers                 │
-│  spr.rs    — .spr reader/writer, RLE (de)compression    │
-│  dat.rs    — .dat parser/writer, editing, composition   │
-│  otb.rs    — items.otb lossless reader/writer           │
-│  itemsxml.rs — items.xml span-based lossless editor     │
-│  protocol.rs — spr:// image serving (atlas, thing, …)   │
-└─────────────────────────────────────────────────────────┘
-```
+## Where things are
 
-### Data flow
+- Backend (`src-tauri/src/`): `lib.rs` has the commands, `spr.rs`, `dat.rs`, `otb.rs` and `itemsxml.rs` read and write one
+  format each, `protocol.rs` serves the pictures.
+- Frontend (`src/`): `App.tsx` owns the open files and tabs, `Viewer.tsx` shows sprites, `ThingsView.tsx` things,
+  `ThingEditor.tsx` edits them, `spr.ts` holds all calls to the backend.
+- **A new command** goes into `lib.rs` and its `generate_handler!`, then with its types into `spr.ts` (camelCase). **A new
+  picture route** goes into `protocol.rs` `dispatch`, with its address in `spr.ts`.
 
-1. User picks or drops a `.spr` or `.dat` file.
-2. `probe_pair` finds the sibling file in the same directory (same stem → `tibia.*` → lone file).
-3. `open_spr` / `open_dat` load files into in-memory managers (`Arc<RwLock<…>>`).
-4. **Preview**: frontend builds `spr://` (or `http://spr.localhost` on Windows) URLs; `protocol.rs` renders PNGs on demand.
-5. **Export**: frontend calls invoke commands; Rust composes images and writes PNG/GIF/ZIP to disk.
+## File formats
 
-### Custom URI scheme (`protocol.rs`)
+- `.spr`: 32×32 sprites. The reader tries several header layouts and takes the best. `.otfi` with `transparency: true`
+  means RGBA.
+- `.dat`: items start at id 100, outfits, effects and missiles at 1. The parser tries the flag tables of each version until
+  one ends exactly at the end of the file. 7.50 and older has no patternZ byte. Entries without sprites are legal.
+- Keep the comments that explain how a format is detected.
 
-Registered as `spr`. On Windows the frontend uses `http://spr.localhost` instead (see `spr.ts` `protocolBase`).
+## Editing without loss
 
-| Route | Purpose |
-|-------|---------|
-| `/atlas.png` | Sprite atlas for raw sprite grid |
-| `/flags.bin` | One byte per sprite: 1 = non-empty |
-| `/thing.png` | Single composed thing cell |
-| `/things.png` | Horizontal strip of thing previews (grid row atlas) |
+- `Thing.attrs` and `Thing.groups` are what is written. `width`, `frames`, `sprite_index` and `props` are only derived for
+  the view: never write from them.
+- Each attribute keeps its bytes in `raw`, and they are written back as long as the value is unchanged. Unknown flags are
+  kept, and the order is never changed.
+- `validate_thing` refuses what the file's layout cannot hold.
+- A sprite is replaced in place only when one slot uses it; otherwise it gets a new id. Untouched sprites keep their order.
+- In `items.xml` only the changed `<item>` is written anew. `items.otb` is kept as a raw tree.
+- Saving writes a temporary file and renames it, only for files with changes.
 
-Query params always include `path` (spr file). Thing routes also need `dat`, `cat`, `id`, `transparent`.
+## Frontend
 
-### Tauri commands (`lib.rs`)
-
-| Command | Role |
-|---------|------|
-| `open_spr` / `close_spr` | Load/unload .spr |
-| `open_dat` / `close_dat` | Load/unload .dat |
-| `probe_pair` | Resolve .spr+.dat siblings + `.otfi` transparency |
-| `get_things` / `get_thing` | List/detail for a category |
-| `export_thing` | Single PNG (`mode`: `"image"` or `"sheet"`) |
-| `export_thing_gif` | Animated GIF for a thing |
-| `export_things` | Batch PNGs (parallel via rayon) |
-| `export_things_sheet` | Combined spritesheet PNG |
-| `export_sprites` | Raw sprite atlas export |
-| `export_things_to_zip` / `export_combined_sheet_to_zip` | Zip exports |
-| `open_otb` / `close_otb`, `open_items_xml` / `close_items_xml` | Load/unload server item files |
-| `get_flag_specs` | Attribute catalog for the open .dat's client version |
-| `update_thing` | Replace a thing's `attrs` + `groups` (validated against the file layout) |
-| `replace_thing_sprites` | Apply an image file to a thing cell / whole sheet / resized footprint |
-| `import_sprite` | Import one 32×32 image into a single sprite slot |
-| `get_server_items` / `update_otb_item` / `add_otb_item` | items.otb entries for a client id |
-| `get_xml_items` / `update_xml_item` / `add_xml_item` | items.xml entries for a server id |
-| `get_dirty` / `save_changed` | Unsaved-edit flags; write only the files that changed |
-
-Serde structs use `camelCase` on the wire. Errors are `Result<_, String>`.
-
-## Directory map
-
-```
-src/
-  App.tsx              Root layout, file open/close, tabs, toasts
-  Landing.tsx          Empty state + recent files
-  Viewer.tsx           Raw sprite grid (virtualized rows, search, export)
-  ThingsView.tsx       Item/outfit/effect/missile browser + detail panel
-  ExportSettingsDialog.tsx
-  ThingEditor.tsx      Item/thing editor (geometry, sprites, flags, otb, xml)
-  spr.ts               All Tauri invoke + URL helpers + parseSearch
-  settings.ts          Export presets (localStorage)
-  main.tsx / index.css React entry / all styles (ss- prefixed classes)
-
-src-tauri/src/
-  lib.rs               Tauri entry, command handlers, app state
-  spr.rs               SPR reader (auto-detects u16 vs u32 sprite count)
-  dat.rs               DAT parser/writer (auto-detects client version), editing, composition
-  otb.rs               items.otb lossless node-tree reader/writer + typed item views
-  itemsxml.rs          items.xml byte-span editor (quick-xml for positions)
-  protocol.rs          Async URI scheme handler
-  main.rs              Thin binary wrapper
-
-src-tauri/examples/
-  probe.rs             Debug single sprite extraction
-  probe_dat.rs         Debug thing rendering to files
-  roundtrip.rs         Byte-identity check for all four writers
-  edit_test.rs         Edit/save/re-open checks on a scratch copy
-
-scripts/
-  prepare-portable.mjs Post-build step producing sprx-portable.exe
-```
-
-## Domain knowledge
-
-### Tibia file formats
-
-- **`.spr`**: Sprite sheet. 32×32 pixels per sprite. Extended format uses u32 sprite count + optional RGBA (4-channel) compression. Reader scores candidate header layouts and picks the best fit.
-- **`.dat`**: Thing metadata (items start at id 100; outfits/effects/missiles at 1). Parser tries version-specific flag tables until one consumes the file exactly to EOF.
-  - Versions ≤ 7.50 do **not** encode a patternZ byte in texture patterns.
-  - Zero-sprite placeholder entries are legal (some clients use them as id gaps) — don't treat `total == 0` as a parse error.
-- **`.otfi`**: Optional sibling file; `transparency: true` forces RGBA decompression.
-
-### Thing categories
-
-`item` | `outfit` | `effect` | `missile` — match `dat::Category` and frontend `ThingCategory`.
-
-### Editing model (lossless)
-
-- `Thing.attrs` (`ThingAttr`) and `Thing.groups` (`FrameGroup`) are the source of truth for the writer; `width`/`frames`/`sprite_index`/`props` are a derived render view (`merge_groups`, `derive_props`). Never write from the derived fields.
-- Every attribute keeps its original payload in `raw`; on write it is reused verbatim while the typed value still decodes to the same thing, so non-canonical bytes survive. Unknown/ignored flags are kept as `kind: none`/`raw` entries. Order is file order — the UI inserts new flags by ascending id but never reorders existing ones.
-- `DatFile.config` (`DatConfig`) records the detected layout (extended ids, frame durations, frame groups, varint attrs); `validate_thing` rejects edits the layout cannot express (e.g. a wrong payload kind for a flag id, patternZ on ≤7.50).
-- `.spr` edits live in an overlay (`SprFileReader.overlay`); `write_bytes` keeps untouched blobs in original order (shared addresses stay shared), drops only replaced data, appends new sprites. A sprite is replaced in place only when exactly one slot references it; otherwise a fresh id is allocated.
-- `items.otb` is a raw node tree; item attributes are `(id, bytes)` in order with typed views for known ids. `items.xml` is edited by byte span: only the re-serialized `<item>` element changes, everything else is untouched.
-- Saving writes atomically (temp file + rename) and only for files whose manager reports `dirty`.
-
-### Composition modes
-
-- **image**: First-frame preview cell (uses `preview_pattern` for default frame/direction).
-- **sheet**: Full spritesheet (patterns×layers wide, frames×patterns×mount tall).
-
-## Conventions
-
-### Rust
-
-- File managers hold parsed data in memory at open time for fast random access.
-- `SprManager` / `DatManager` are behind `Arc<RwLock<…>>`; commands take `State<…>`.
-- Image output goes through `dat::encode_png` / `dat::compose_thing_gif`.
-- `unique_output_path` appends ` (2)`, ` (3)`, … when auto-exporting to avoid overwrites.
-- Ported from SpriteForge — keep comments that explain format detection logic.
-
-### TypeScript / React
-
-- Functional components, hooks only. `memo` on hot grid rows (`GridRow`, `ThingRow`).
-- State is local per view; `App.tsx` owns the open file set and tab selection.
-- `localStorage` keys: `sprx.recent`, `sprx.exportSettings`.
-- CSS classes use `ss-` prefix (see `index.css`). No CSS-in-JS, no Tailwind.
-- Toast via `showToast` callback prop; auto-dismiss after 3.5s.
-
-### Item editor (frontend)
-
-- `ThingEditor.tsx` renders inside the details pane when the pencil toggle is on (`ss-details-editing` widens it): geometry, animation, sprite slots, flags, items.otb, items.xml sections. Inputs commit on blur/Enter (`NumField`/`TextField`) and call the backend immediately; the refreshed thing flows back through `applyThing` in `ThingsView`.
-- OS image drops arrive via `App.tsx` (`onDragDropEvent`) and are routed through `imageDropRef` (`ImageDropHandlers`) to `ThingsView`, which resolves the target with `elementFromPoint`: a `[data-slot]` tile → `import_sprite`; the details pane → the edit cell of the selected thing; a `[data-thing-id]` grid cell → that thing's preview cell. Image size decides cell vs. whole sheet vs. resize.
-- After any edit call `onEdited(spriteCount?)`: it bumps `spr.version` / `dat.cacheKey` (protocol image caches) and refreshes the dirty flags shown on the sidebar Save button (Ctrl+S).
-
-### Adding a feature
-
-1. **Backend logic** → `dat.rs` or `spr.rs` (pure Rust, testable via `examples/`).
-2. **New API surface** → `#[tauri::command]` in `lib.rs`, register in `invoke_handler!`.
-3. **Frontend types + invoke** → `spr.ts` (mirror serde field names in camelCase).
-4. **UI** → relevant view component; keep export flows consistent with existing dialog/save patterns.
-
-### Adding a protocol route
-
-1. Add handler branch in `protocol.rs` `dispatch`.
-2. Add URL builder in `spr.ts`.
-3. Document the route in this file.
-
-## UI notes
-
-- Frameless window with custom titlebar (`data-tauri-drag-region`).
-- Drag-and-drop enabled via `getCurrentWebview().onDragDropEvent`.
-- `Ctrl/Cmd+O` opens file picker.
-- Sprite grid virtualizes rows; thing grid does the same with row atlases from `/things.png`.
-- Export settings support a fixed output folder (`useFixedFolder`) that skips save dialogs.
+- Function components and hooks, `memo` on grid rows. Lists are virtualized. CSS classes start with `ss-`; no CSS-in-JS,
+  no Tailwind.
+- Editor fields commit on blur or Enter. After any edit call `onEdited(spriteCount?)`: it refreshes the picture caches and
+  the Save button.
+- Dropped pictures arrive in `App.tsx` and go through `imageDropRef` to `ThingsView`, which looks at what is under the
+  cursor.
 
 ## What not to do
 
-- Do not add network dependencies or remote asset loading — this is a local file tool.
-- Do not break the `spr://` / `http://spr.localhost` dual-base URL logic; both platforms must keep working.
-- Do not ask the user to pick extended/legacy SPR format or DAT version — auto-detection handles it.
-- Avoid pulling SpriteForge back in as a dependency; code is vendored/adapted, not linked.
-- Keep changes minimal. No new abstractions unless the pattern repeats 3+ times.
-- Do not add tests, docs, or config files unless explicitly requested.
+- No network: this is a tool for local files.
+- Do not break the two picture addresses, `spr://` and on Windows `http://spr.localhost`.
+- Do not ask the user for the format or version of a file: it is detected.
+- No dependency on Sprite Forge; its code is adapted here.
+- No tests, docs or config files unless asked.
