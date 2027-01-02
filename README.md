@@ -1,55 +1,26 @@
 # SPRx
 
-A minimal, fast viewer and extractor for Tibia client files. Open → Search/Find → Export.
-
-Opens a `Tibia.dat` + `Tibia.spr` pair (pick either file — the sibling is found automatically).
-
-Uses SpriteForge `.spr`/`.dat` reading code (`spr_manager.rs` / `dat_reader.rs` / `sprite_protocol.rs`, adapted), but is a fully standalone Tauri app.
-
-Thanks https://github.com/Frenvius
-
-## Prerequisites
-
-Install [Bun](https://bun.sh):
-
-```sh
-curl -fsSL https://bun.sh/install | bash
-```
-
-On Windows (PowerShell):
-
-```sh
-powershell -c "irm bun.sh/install.ps1 | iex"
-```
+A small, fast viewer, extractor and item editor for Tibia client files. Open `Tibia.dat` or `Tibia.spr`, and it finds the other one by itself.
 
 ## Development
 
+You need [Bun](https://bun.sh) and [Rust](https://rustup.rs).
+
 ```sh
 bun install
-bun run tauri:dev
+bun run tauri:dev     # on Linux: ./sprx.sh
 ```
 
 ## Build
 
 ```sh
-# Portable .exe only (no installer)
-bun run tauri:build:portable
-
-# NSIS installer + portable .exe
-bun run tauri:build:all
-
-# NSIS installer only
-bun run tauri:build
+bun run tauri:build:portable   # one portable .exe: src-tauri/target/release/sprx-portable.exe
+bun run tauri:build            # installer: src-tauri/target/release/bundle/nsis/
+bun run tauri:build:all        # both
 ```
 
-Outputs:
+[AGENTS.md](AGENTS.md) describes the code and the command-line checks.
 
-- **Portable**: `src-tauri/target/release/sprx-portable.exe` — single file, no installation required. Copy it anywhere and run.
-- **Installer**: `src-tauri/target/release/bundle/nsis/`
+## Credits
 
-## CLI probes
-
-```sh
-cargo run --example probe -- <file.spr> [out.png] [start_id]
-cargo run --example probe_dat -- <file.dat> <file.spr> [out_dir]
-```
+The code that reads `.spr` and `.dat` files is adapted from [Sprite Forge](https://github.com/Frenvius/sprite-forge) by Frenvius. Thank you!
